@@ -5,6 +5,11 @@ description: Ultra-lightweight high-frequency Windows GPU/VRAM/RAM/CPU telemetry
 
 # IVmon Agent Usage Guide
 
+## 0. Installation (if `ivmon` is not on PATH)
+```powershell
+irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex
+```
+
 ## 1. Self-Discovery
 Run `ivmon capabilities` to verify NVML/PDH availability, GPU name, VRAM total, and supported channels before recording.
 

@@ -27,6 +27,26 @@ It records full-resolution GPU, VRAM, RAM, CPU, throttle-reason, and external lo
 
 *(Measured on NVIDIA GeForce RTX 4060 Laptop GPU 8 GB, Windows 11, 16 logical CPUs via `ivmon bench` and 10 Hz live sessions.)*
 
+## Installation
+
+### Option 1: One-Line PowerShell Installer (Recommended — No Rust Required)
+
+Downloads the latest prebuilt `ivmon.exe`, verifies SHA-256, installs to `%LOCALAPPDATA%\Programs\IVmon`, and adds it to your User `PATH`:
+
+```powershell
+irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex
+```
+
+### Option 2: Direct Prebuilt Binary
+
+Download the standalone `ivmon.exe` (`~2.55 MB`, zero external DLLs) from [GitHub Releases](https://github.com/Number444/IVmon/releases/latest) and place it anywhere on your `PATH`.
+
+### Option 3: Install from Source via Cargo
+
+```powershell
+cargo install --git https://github.com/Number444/IVmon
+```
+
 ## Quick Start
 
 ```powershell
