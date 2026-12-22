@@ -34,23 +34,23 @@ It records full-resolution GPU, VRAM, RAM, CPU, throttle-reason, and external lo
 Downloads the latest prebuilt `ivmon.exe` (with SHA-256 verification) and `SKILL.md` into `%LOCALAPPDATA%\Programs\IVmon`, and adds it to your User `PATH`:
 
 ```powershell
-irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex
+irm https://cnb.cool/Number4444/IVmon/-/git/raw/main/install.ps1 | iex
 ```
 
 From CMD, Git Bash, or hosts with restricted PowerShell execution policy:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://cnb.cool/Number4444/IVmon/-/git/raw/main/install.ps1 | iex"
 ```
 
 ### Option 2: Direct Prebuilt Binary
 
-Download the standalone `ivmon.exe` (`~2.55 MB`, zero external DLLs) from [GitHub Releases](https://github.com/Number444/IVmon/releases/latest) and place it anywhere on your `PATH`.
+Download the standalone `ivmon.exe` (`~2.55 MB`, zero external DLLs) from [CNB Releases](https://cnb.cool/Number4444/IVmon/-/releases/latest) and place it anywhere on your `PATH`.
 
 ### Option 3: Install from Source via Cargo
 
 ```powershell
-cargo install --git https://github.com/Number444/IVmon
+cargo install --git https://cnb.cool/Number4444/IVmon.git
 ```
 
 ## Quick Start

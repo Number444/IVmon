@@ -1,21 +1,21 @@
 # IVmon one-line Windows installer
-# Usage: irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex
+# Usage: irm https://cnb.cool/Number4444/IVmon/-/git/raw/main/install.ps1 | iex
 
 $ErrorActionPreference = 'Stop'
 
-$repo = 'Number444/IVmon'
+$repo = 'Number4444/IVmon'
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\IVmon'
 $destExe = Join-Path $installDir 'ivmon.exe'
-$downloadUrl = "https://github.com/$repo/releases/latest/download/ivmon.exe"
-$shaUrl = "https://github.com/$repo/releases/latest/download/ivmon.exe.sha256"
-$skillUrl = "https://raw.githubusercontent.com/$repo/main/SKILL.md"
+$downloadUrl = "https://cnb.cool/$repo/-/releases/latest/download/ivmon.exe"
+$shaUrl = "https://cnb.cool/$repo/-/releases/latest/download/ivmon.exe.sha256"
+$skillUrl = "https://cnb.cool/$repo/-/git/raw/main/SKILL.md"
 $destSkill = Join-Path $installDir 'SKILL.md'
 
 if (-not (Test-Path $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
-Write-Host "[ivmon] Downloading latest ivmon.exe from GitHub Releases..." -ForegroundColor Cyan
+Write-Host "[ivmon] Downloading latest ivmon.exe from CNB Releases..." -ForegroundColor Cyan
 $tmpExe = "$destExe.download"
 Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpExe -UseBasicParsing
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Ultra-lightweight, high-frequency Windows hardware & process telemetry black-box for AI Agents"
-repository = "https://github.com/Number444/IVmon"
+repository = "https://cnb.cool/Number4444/IVmon"
 
 [[bin]]
 name = "ivmon"

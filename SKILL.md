@@ -7,7 +7,7 @@ description: Ultra-lightweight high-frequency Windows GPU/VRAM/RAM/CPU telemetry
 
 ## 0. Installation (if `ivmon` is not on PATH)
 ```powershell
-irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex
+irm https://cnb.cool/Number4444/IVmon/-/git/raw/main/install.ps1 | iex
 ```
 
 ## 1. Self-Discovery
