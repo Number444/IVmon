@@ -31,10 +31,16 @@ It records full-resolution GPU, VRAM, RAM, CPU, throttle-reason, and external lo
 
 ### Option 1: One-Line PowerShell Installer (Recommended — No Rust Required)
 
-Downloads the latest prebuilt `ivmon.exe`, verifies SHA-256, installs to `%LOCALAPPDATA%\Programs\IVmon`, and adds it to your User `PATH`:
+Downloads the latest prebuilt `ivmon.exe` (with SHA-256 verification) and `SKILL.md` into `%LOCALAPPDATA%\Programs\IVmon`, and adds it to your User `PATH`:
 
 ```powershell
 irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex
+```
+
+From CMD, Git Bash, or hosts with restricted PowerShell execution policy:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Number444/IVmon/main/install.ps1 | iex"
 ```
 
 ### Option 2: Direct Prebuilt Binary
