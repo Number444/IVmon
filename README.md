@@ -1,31 +1,35 @@
 # IVmon
 
-**IVmon** is an ultra-lightweight, high-frequency Windows hardware & process telemetry black-box built in Rust for **AI Agents** and deep performance diagnostics.
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-It records full-resolution GPU, VRAM, RAM, CPU, throttle-reason, and external log events into a tiny, crash-safe, lossless binary container (`.vmon`) — with **zero process injection**, **zero overlay**, **zero GC**, and **zero subprocess spawning**.
+**IVmon** is an ultra-lightweight, high-frequency Windows hardware, process, and **zero-intrusion ETW FPS** telemetry black-box built in Rust for **AI Agents** and deep performance diagnostics.
 
-![IVmon Efficiency Overview](assets/ivmon-overview.png)
+It records full-resolution GPU, VRAM, RAM, CPU, **universal FPS / frametime (1% Low / P99 / hitches)**, throttle-reason, and external log events into a tiny, crash-safe, lossless binary container (`.vmon`) — with **zero process injection**, **zero overlay**, **zero GC**, and **zero subprocess spawning**.
+
+![IVmon Multi-Iteration Optimization & Overview](assets/ivmon-overview.png)
 
 ## Why IVmon?
 
-- **Near-Zero Observer Effect**: Native single static binary (`2.55 MB`, Rust + statically linked `zstd`). Directly calls `nvml.dll`, persistent `pdh.dll` queries, and Win32 APIs (`GlobalMemoryStatusEx`, `GetProcessMemoryInfo`, `GetProcessTimes`) paced by `CreateWaitableTimerExW(HIGH_RESOLUTION)` — **0.057 ms per full 18-channel sample** (`0.004%` estimated steady-state CPU at 10 Hz on a 16-thread CPU).
-- **High-Frequency, Lossless Storage (`.vmon` v1)**: Columnar block encoding (`Delta → ZigZag → LEB128 Varint → Zstd`) compresses 10 Hz lossless 18-channel telemetry down to **`~3–8 bytes/sample`** (`~70–140 KB/hour` in long sessions), flushing independent blocks every N samples or seconds for crash safety.
-- **Root-Cause Observability**: Captures NVIDIA physical VRAM (`NVML`), per-process WDDM `Local`/`Shared` VRAM (`PDH`), and `Adapter Dedicated` VRAM side-by-side — automatically exposing hidden driver/overlay VRAM gaps (`hidden_gap_mb`), NVML clock-throttle reason percentages (`throttle_pct`), and target CPU% alongside external app log events on the exact same millisecond timeline.
-- **Built for AI Agents**: Every recording knob is controllable from CLI flags (`--proc`, `--pid`, `--hz`, `--channels`, `--profile`, `--tol`, `--debounce`, `--log-match`, `--stop-file`, `--json-events`). Ships with `capabilities` self-discovery, strict single-line NDJSON lifecycle events, and a ready-to-use [`SKILL.md`](SKILL.md).
+- **Near-Zero Observer Effect**: Native single static binary (**`2.16 MB`**, Rust + statically linked `zstd`). Directly calls `nvml.dll`, raw `pdh.dll` counters (zero-allocation UTF-16 matching), Win32 APIs, and kernel ETW paced by `CreateWaitableTimerExW(HIGH_RESOLUTION)` — **`0.032 ms` per full 22-channel sample** (`0.002%` estimated steady-state CPU at 10 Hz, **`2.6–3.3 MB`** physical working set).
+- **Decoupled Zero-Intrusion ETW FPS (`v0.2.0`)**: Subscribes to Windows kernel `Microsoft-Windows-DXGI` & `Microsoft-Windows-D3D9` `Present` events (kernel-side Event-ID filtering + 12 KB lock-free SPSC ring + 5.6 KB fixed histogram) — works on any D3D9/11/12, Vulkan (DXGI swapchain), DLSS/XeSS/FSR Frame Generation, or GPU-accelerated app without DLL injection or anti-cheat triggers. Enabled by default; if ETW permission is unavailable or fails at runtime, it explicitly reports `fps_error` and falls back cleanly **without pausing or interrupting** other channels.
+- **High-Frequency, Lossless Storage (`.vmon` v1)**: Columnar block encoding (`Delta → ZigZag → LEB128 Varint → Zstd` with reusable bounded-window compressor) compresses 10 Hz lossless telemetry down to **`~3–12 bytes/sample`**, flushing independent blocks every N samples or seconds for crash safety.
+- **Root-Cause Observability**: Captures NVIDIA physical VRAM (`NVML`), per-process WDDM `Local`/`Shared` VRAM (`PDH`), `Adapter Dedicated` VRAM, and exact frame pacing (`1% Low` / `0.1% Low` / `P99` / `≥50ms` & `≥100ms` hitches) side-by-side — automatically exposing hidden driver/overlay VRAM gaps (`hidden_gap_mb`), NVML clock-throttle reasons (`throttle_pct`), and external app log events on the exact same millisecond timeline.
+- **Built for AI Agents**: Every knob is controllable via CLI flags (`--proc`, `--pid`, `--hz`, `--channels`, `--profile`, `--no-fps`, `--tol`, `--debounce`, `--log-match`, `--stop-file`, `--json-events`). Ships with `capabilities` self-discovery, strict single-line NDJSON lifecycle events, and a drop-in [`SKILL.md`](SKILL.md).
 
-## Measured Efficiency
+## Multi-Iteration Optimization Benchmark
 
-| Metric | Measured Result | Notes |
-|---|---|---|
-| **Full 18-channel sample latency** | **`0.057 ms`** | NVML `0.009 ms` + PDH `0.044 ms` + Win32 `0.001 ms` |
-| **Sampling frequency** | **`10.0 Hz`** default (`0.5–20 Hz`) | Exact `100 ms` zero-drift kernel high-res timer |
-| **Steady-state CPU @ 10 Hz** | **`0.004%`** est. | 16-thread Windows 11 host, zero child processes |
-| **Zstd block encode latency** | **`0.11 ms`** | Per 200-sample columnar block (level 6) |
-| **Lossless `.vmon` density** | **`8.7 B/sample`** (15s w/ header) | Drops to **`~3 B/sample`** at 512-sample blocks |
-| **De-fragmented `compact.csv`** | **`93.9%`** row reduction | Core-channel anchor deadband + debounce |
-| **Binary footprint** | **`2.55 MB`** | Single static `ivmon.exe`, zero external DLLs |
+| Metric | `v0.1.0` Baseline | `v0.2.0` (+ETW FPS) | `v0.2.0-opt` (Current) | Improvement |
+|---|---|---|---|---|
+| **Full sample latency** | `0.057 ms` | `0.047 ms` | **`0.032 ms`** | **-44%** |
+| **PDH VRAM poll latency** | `0.044 ms` | `0.039 ms` | **`0.024 ms`** | **-45%** (raw PDH + zero-alloc UTF-16) |
+| **ETW FPS `poll()` latency** | — | `0.000 ms` | **`0.000 ms`** | Lock-free SPSC ring |
+| **Physical RAM (Working Set)** | `35.8 MB` | `35.8 MB` | **`2.6–3.3 MB`** | **-91%** (post-init cold page trim) |
+| **Steady-state CPU @ 10 Hz** | `0.004%` | `0.003%` | **`0.002%`** | **-50%** |
+| **1000-sample columnar encode** | `0.23 ms` | `0.23 ms` | **`0.13–0.17 ms`** | Reusable 32 KB window Zstd CCtx |
+| **Single static binary size** | `2.55 MB` | `2.60 MB` | **`2.16 MB`** | **-17%** vs `v0.2.0` |
+| **Lossless `.vmon` density** | `~3–9 B/s` | `12.5 B/s` (6s) | **`11.98 B/s`** (6s) | `~3–6 B/s` in long sessions |
 
-*(Measured on NVIDIA GeForce RTX 4060 Laptop GPU 8 GB, Windows 11, 16 logical CPUs via `ivmon bench` and 10 Hz live sessions.)*
+*(Measured on NVIDIA GeForce RTX 4060 Laptop GPU 8 GB, Windows 11, 16 logical CPUs via `ivmon bench --samples 1000` and 10 Hz live sessions. Pure `fps+ram+cpu` mode uses only `1.0 MB` WS / `1.1 MB` Private RAM.)*
 
 ## Installation
 
@@ -45,7 +49,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://cnb.cool/Num
 
 ### Option 2: Direct Prebuilt Binary
 
-Download the standalone `ivmon.exe` (`~2.55 MB`, zero external DLLs) from [CNB Releases](https://cnb.cool/Number4444/IVmon/-/releases/latest) and place it anywhere on your `PATH`.
+Download the standalone `ivmon.exe` (`2.16 MB`, zero external DLLs) from [CNB Releases](https://cnb.cool/Number4444/IVmon/-/releases/latest) (or GitHub mirror) and place it anywhere on your `PATH`.
 
 ### Option 3: Install from Source via Cargo
 
@@ -53,22 +57,27 @@ Download the standalone `ivmon.exe` (`~2.55 MB`, zero external DLLs) from [CNB R
 cargo install --git https://cnb.cool/Number4444/IVmon.git
 ```
 
+> **Note on ETW FPS Permissions**: Kernel ETW tracing requires either Administrator privileges or adding your Windows user once to the `Performance Log Users` group (`net localgroup "Performance Log Users" %USERNAME% /add`, then re-login). Without it, IVmon emits an explicit `fps_error` warning and continues recording all other channels normally.
+
 ## Quick Start
 
 ```powershell
-# 1. Self-discover host GPU, PDH LUID, and supported channels (JSON)
+# 1. Self-discover host GPU, PDH LUID, ETW FPS availability, and supported channels (JSON)
 ivmon capabilities
 
-# 2. Run built-in latency, memory, and compression benchmark
-ivmon bench --samples 200
+# 2. Run built-in latency, memory, and columnar compression benchmark
+ivmon bench --samples 1000
 
-# 3. Record any target process at 10 Hz with NDJSON Agent lifecycle events
+# 3. Record any target process at 10 Hz (GPU + VRAM + RAM + CPU + ETW FPS)
 ivmon record --proc Cyberpunk2077 --hz 10 --profile full --out .\session --json-events
 
-# 4. System-wide GPU/VRAM monitor for 60 seconds (no --proc required)
+# 4. Disable ETW FPS explicitly (zero ETW session, zero background thread)
+ivmon record --proc Cyberpunk2077 --hz 10 --no-fps --out .\session_nofps
+
+# 5. System-wide monitor for 60 seconds (auto-tracks dominant renderer PID for FPS)
 ivmon record --duration 60 --hz 10 --out .\sys_60s
 
-# 5. Record with non-locking external log regex event tagging & graceful stop-file
+# 6. Record with non-locking external log regex tagging & graceful stop-file
 ivmon record `
   --proc vodka `
   --hz 10 `
@@ -83,7 +92,7 @@ ivmon record `
 
 ### Post-Analysis Subcommands
 
-Every recording automatically generates `<out>.vmon`, `<out>.summary.json` (percentiles, `hidden_gap_mb`, `throttle_pct`, `session_drift`, `event_counts`), and `<out>.compact.csv` (de-fragmented state timeline). You can also query `.vmon` files anytime:
+Every recording automatically generates `<out>.vmon`, `<out>.summary.json` (percentiles, exact `fps` / `1% Low` / `0.1% Low` / `P99` / hitches, `hidden_gap_mb`, `throttle_pct`, `session_drift`, `event_counts`), and `<out>.compact.csv` (de-fragmented state timeline). You can also query `.vmon` files anytime:
 
 ```powershell
 # Inspect header metadata, block counts, compression ratio, and timeline events
@@ -96,12 +105,12 @@ ivmon slice .\session.vmon --from 120 --to 135 --out .\stutter_slice.csv
 ivmon summary .\session.vmon --from 60 --to 300
 
 # Re-tune deduplication tolerances without re-recording
-ivmon compact .\session.vmon --tol vram=32,card=48,gpu=8 --debounce 2 --out .\tight.compact.csv
+ivmon compact .\session.vmon --tol vram=32,card=48,gpu=8,fps=6 --debounce 2 --out .\tight.compact.csv
 ```
 
 ## Channels & Profiles
 
-Agents can trim overhead or data scope at launch using `--profile` or `--channels`:
+Agents can trim overhead or data scope at launch using `--profile`, `--channels`, or `--no-fps`:
 
 | Channel | Metrics Recorded |
 |---|---|
@@ -110,10 +119,11 @@ Agents can trim overhead or data scope at launch using `--profile` or `--channel
 | `vram_proc` | `adapter_ded_mb`, `target_local_mb`, `target_shared_mb`, `other_local_mb`, `other_shared_mb`, `top_others` (slow channel) |
 | `ram` | `sys_ram_avail_mb`, `target_ram_ws_mb`, `target_ram_pm_mb`, `target_handles` (slow channel) |
 | `cpu` | `target_cpu_pct` (normalized to total logical CPUs) |
+| `fps` | `fps`, `frame_ms_avg`, `frame_ms_max`, `presents`, plus exact session `1% Low` / `0.1% Low` / `P99` / `≥50ms` & `≥100ms` hitches via kernel ETW |
 
-- `--profile full`: `gpu,gpu_ext,vram_proc,ram,cpu` (default)
+- `--profile full`: `gpu,gpu_ext,vram_proc,ram,cpu,fps` (default; `fps` degrades gracefully on permission error without pausing)
 - `--profile vram`: `gpu,vram_proc,ram`
-- `--profile lite`: `gpu,ram,cpu` (skips PDH completely)
+- `--profile lite`: `gpu,ram,cpu` (skips PDH & ETW completely)
 
 ## AI Agent Integration
 
