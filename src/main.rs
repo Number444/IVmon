@@ -4,6 +4,7 @@ mod storage;
 mod timer;
 
 use crate::cli::{channel_mask_names, resolve_channel_mask, Cli, Commands, RecordArgs};
+use crate::sensors::fps::{probe_capability as probe_fps_capability, FpsSensor};
 use crate::sensors::log_tail::LogTailer;
 use crate::sensors::nvml::NvmlSensor;
 use crate::sensors::pdh::PdhGpuSensor;
@@ -15,8 +16,8 @@ use crate::storage::analyze::{
     build_summary, format_epoch_ms, write_compact_csv, write_slice_csv, Tolerances,
 };
 use crate::storage::codec::{
-    read_vmon, EventRecord, Sample, VmonData, VmonMeta, VmonWriter, CH_CPU, CH_GPU, CH_GPU_EXT,
-    CH_RAM, CH_VRAM_PROC,
+    read_vmon, EventRecord, Sample, VmonData, VmonMeta, VmonWriter, CH_CPU, CH_FPS, CH_GPU,
+    CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
 };
 use crate::timer::HighResTimer;
 use chrono::Local;
@@ -56,6 +57,7 @@ fn with_suffix(prefix: &PathBuf, suffix: &str) -> PathBuf {
 fn cmd_capabilities() {
     let nvml = NvmlSensor::try_init(0);
     let pdh = PdhGpuSensor::try_init();
+    let fps_cap = probe_fps_capability();
     let (ws_mb, pm_mb) = get_self_memory_mb();
     let cap = json!({
         "tool": "ivmon",
@@ -73,7 +75,8 @@ fn cmd_capabilities() {
             "available": pdh.is_some(),
             "default_luid": pdh.as_ref().map(|p| p.luid_filter.clone()),
         },
-        "channels": ["gpu", "gpu_ext", "vram_proc", "ram", "cpu"],
+        "fps_etw": fps_cap,
+        "channels": ["gpu", "gpu_ext", "vram_proc", "ram", "cpu", "fps"],
         "profiles": ["full", "vram", "lite"],
         "log_presets": ["vodka"],
         "hz_range": [0.5, 20.0],
@@ -88,12 +91,14 @@ fn cmd_bench(samples: usize) {
     let nvml = NvmlSensor::try_init(0);
     let mut pdh = PdhGpuSensor::try_init();
     let mut self_proc = TargetProcessHandle::open(std::process::id());
+    let mut fps_sensor = FpsSensor::try_start(Some(std::process::id())).ok();
 
     let t0 = Instant::now();
     let mut collected = Vec::with_capacity(samples);
     let mut nvml_us = 0u128;
     let mut pdh_us = 0u128;
     let mut proc_us = 0u128;
+    let mut fps_us = 0u128;
 
     for i in 0..samples {
         let mut s = Sample {
@@ -135,6 +140,15 @@ fn cmd_bench(samples: usize) {
             s.target_handles = pr.target_handles;
             s.target_cpu_dpct = pr.target_cpu_dpct;
         }
+        if let Some(f) = &mut fps_sensor {
+            let a = Instant::now();
+            let fs = f.poll();
+            fps_us += a.elapsed().as_micros();
+            s.fps_dfps = fs.fps_dfps;
+            s.frame_ms_avg_d = fs.frame_ms_avg_d;
+            s.frame_ms_max_d = fs.frame_ms_max_d;
+            s.present_count = fs.present_count;
+        }
         collected.push(s);
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -166,6 +180,8 @@ fn cmd_bench(samples: usize) {
         "avg_nvml_ms": ((nvml_us as f64 / samples as f64 / 1000.0) * 1000.0).round() / 1000.0,
         "avg_pdh_ms": ((pdh_us as f64 / samples as f64 / 1000.0) * 1000.0).round() / 1000.0,
         "avg_proc_ms": ((proc_us as f64 / samples as f64 / 1000.0) * 1000.0).round() / 1000.0,
+        "avg_fps_poll_ms": ((fps_us as f64 / samples as f64 / 1000.0) * 1000.0).round() / 1000.0,
+        "fps_etw_active": fps_sensor.is_some(),
         "encode_block_ms": (enc_ms * 100.0).round() / 100.0,
         "compressed_bytes": compressed_bytes,
         "bytes_per_sample_est": ((compressed_bytes as f64 / samples as f64) * 100.0).round() / 100.0,
@@ -178,6 +194,9 @@ fn cmd_bench(samples: usize) {
 
 fn cmd_record(args: RecordArgs) -> Result<(), String> {
     let mut channel_mask = resolve_channel_mask(args.profile, &args.channels)?;
+    if args.no_fps {
+        channel_mask &= !CH_FPS;
+    }
     let mut tol = Tolerances::default();
     if let Some(ref spec) = args.tol {
         tol.apply_overrides(spec)?;
@@ -210,6 +229,29 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
             channel_mask &= !CH_VRAM_PROC;
         }
         p
+    } else {
+        None
+    };
+
+    // Independent ETW FPS sensor: record by default, explicitly report error & fall back without pausing recording
+    let mut fps_sensor = if channel_mask & CH_FPS != 0 {
+        match FpsSensor::try_start(args.pid) {
+            Ok(sensor) => Some(sensor),
+            Err(err) => {
+                eprintln!("[ivmon] ERROR fps_etw init failed: {err} (falling back without fps channel)");
+                emit_event(
+                    args.json_events,
+                    "fps_error",
+                    json!({
+                        "stage": "init",
+                        "error": err,
+                        "fallback": "continuing without fps channel"
+                    }),
+                );
+                channel_mask &= !CH_FPS;
+                None
+            }
+        }
     } else {
         None
     };
@@ -365,6 +407,9 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
                             luid_resolved_for_target = true;
                         }
                     }
+                    if let Some(ref mut f) = fps_sensor {
+                        f.set_target_pid(Some(pid));
+                    }
                 } else {
                     if !seen_target {
                         if args.no_wait {
@@ -505,7 +550,54 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
             }
         }
 
-        // 4. Optional Log Tailer (on slow tick)
+        // 4. Independent ETW FPS sensor (non-blocking ring drain; runtime failure reports & degrades cleanly)
+        let mut drop_fps = false;
+        if let Some(ref mut f) = fps_sensor {
+            if let Some(err) = f.take_runtime_error() {
+                eprintln!("[ivmon] ERROR fps_etw runtime failed: {err} (continuing other channels)");
+                emit_event(
+                    args.json_events,
+                    "fps_error",
+                    json!({
+                        "stage": "runtime",
+                        "error": err,
+                        "fallback": "continuing other channels without pausing"
+                    }),
+                );
+                let ev = EventRecord {
+                    t_ms,
+                    kind: "fps_error".to_string(),
+                    data: err,
+                };
+                event_buf.push(ev.clone());
+                if args.no_vmon {
+                    in_mem_events.push(ev);
+                }
+                drop_fps = true;
+            } else {
+                let fs = f.poll();
+                sample.fps_dfps = fs.fps_dfps;
+                sample.frame_ms_avg_d = fs.frame_ms_avg_d;
+                sample.frame_ms_max_d = fs.frame_ms_max_d;
+                sample.present_count = fs.present_count;
+                if fs.frame_ms_max_d >= 1000 {
+                    let ev = EventRecord {
+                        t_ms,
+                        kind: "fps_hitch".to_string(),
+                        data: format!("{:.1}ms", fs.frame_ms_max_d as f64 / 10.0),
+                    };
+                    event_buf.push(ev.clone());
+                    if args.no_vmon {
+                        in_mem_events.push(ev);
+                    }
+                }
+            }
+        }
+        if drop_fps {
+            fps_sensor = None;
+        }
+
+        // 5. Optional Log Tailer (on slow tick)
         if is_slow_tick {
             if let Some(ref mut tailer) = log_tailer {
                 for (tag, line) in tailer.poll() {
@@ -553,6 +645,24 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
         } else {
             next_tick = Instant::now();
         }
+    }
+
+    // Persist exact session-wide FPS histogram summary and stop ETW session cleanly
+    if let Some(f) = fps_sensor.take() {
+        if let Some(fps_sum) = f.session_summary() {
+            if let Ok(json_str) = serde_json::to_string(&fps_sum) {
+                let ev = EventRecord {
+                    t_ms: prev_t_ms.unwrap_or(0),
+                    kind: "fps_session".to_string(),
+                    data: json_str,
+                };
+                event_buf.push(ev.clone());
+                if args.no_vmon {
+                    in_mem_events.push(ev);
+                }
+            }
+        }
+        drop(f);
     }
 
     // Final flush

@@ -1,6 +1,7 @@
+use crate::sensors::fps::FpsSessionSummary;
 use crate::sensors::nvml::decode_throttle_reasons;
 use crate::storage::codec::{
-    EventRecord, Sample, VmonData, CH_CPU, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
+    EventRecord, Sample, VmonData, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
 };
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ pub struct Tolerances {
     pub sysfree_mb: f64,
     pub other_mb: f64,
     pub cpu_pct: f64,
+    pub fps: f64,
 }
 
 impl Default for Tolerances {
@@ -32,6 +34,7 @@ impl Default for Tolerances {
             sysfree_mb: 256.0,
             other_mb: 256.0,
             cpu_pct: 12.0,
+            fps: 6.0,
         }
     }
 }
@@ -55,6 +58,7 @@ impl Tolerances {
                 "sysfree" | "sys_ram" => self.sysfree_mb = val,
                 "other" | "other_local" => self.other_mb = val,
                 "cpu" => self.cpu_pct = val,
+                "fps" => self.fps = val,
                 other => return Err(format!("unknown tolerance key '{other}'")),
             }
         }
@@ -95,6 +99,8 @@ pub struct SummaryReport {
     pub samples: usize,
     pub vmon_bytes: u64,
     pub bytes_per_sample: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<FpsSessionSummary>,
     pub metrics: BTreeMap<String, MetricStats>,
     pub throttle_pct: BTreeMap<String, f64>,
     pub session_drift: BTreeMap<String, f64>,
@@ -215,6 +221,87 @@ pub fn build_summary(
     if m & CH_CPU != 0 {
         add_stat!("target_cpu_pct", |s| s.target_cpu_dpct as f64 / 10.0);
     }
+    if m & CH_FPS != 0 {
+        let active_fps: Vec<f64> = win
+            .iter()
+            .filter(|s| s.fps_dfps > 0)
+            .map(|s| s.fps_dfps as f64 / 10.0)
+            .collect();
+        if let Some(st) = compute_stats(active_fps) {
+            metrics.insert("fps".to_string(), st);
+        }
+        let active_ft_avg: Vec<f64> = win
+            .iter()
+            .filter(|s| s.frame_ms_avg_d > 0)
+            .map(|s| s.frame_ms_avg_d as f64 / 10.0)
+            .collect();
+        if let Some(st) = compute_stats(active_ft_avg) {
+            metrics.insert("frame_ms_avg".to_string(), st);
+        }
+        let active_ft_max: Vec<f64> = win
+            .iter()
+            .filter(|s| s.frame_ms_max_d > 0)
+            .map(|s| s.frame_ms_max_d as f64 / 10.0)
+            .collect();
+        if let Some(st) = compute_stats(active_ft_max) {
+            metrics.insert("frame_ms_max".to_string(), st);
+        }
+    }
+
+    // Recover exact session-wide FpsSessionSummary from fps_session event when full window
+    let fps_summary = if m & CH_FPS != 0 {
+        let full_window = from_s.is_none() && to_s.is_none();
+        if full_window {
+            data.events
+                .iter()
+                .rev()
+                .find(|ev| ev.kind == "fps_session")
+                .and_then(|ev| serde_json::from_str::<FpsSessionSummary>(&ev.data).ok())
+        } else {
+            // Windowed offline summary: approximate from present_count & per-tick max frametime
+            let total_frames: u64 = win.iter().map(|s| s.present_count as u64).sum();
+            if total_frames > 0 && dur_s > 0.05 {
+                let fps_avg = round1(total_frames as f64 / dur_s);
+                let mut fts: Vec<f64> = win
+                    .iter()
+                    .filter(|s| s.frame_ms_max_d > 0)
+                    .map(|s| s.frame_ms_max_d as f64 / 10.0)
+                    .collect();
+                fts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let p = |q: f64| -> f64 {
+                    if fts.is_empty() {
+                        0.0
+                    } else {
+                        let idx = ((fts.len() - 1) as f64 * q).floor() as usize;
+                        fts[idx.min(fts.len() - 1)]
+                    }
+                };
+                let avg_ms = if fps_avg > 0.01 { round1(1000.0 / fps_avg) } else { 0.0 };
+                let p95 = round1(p(0.95));
+                let p99 = round1(p(0.99));
+                let max_ms = round1(*fts.last().unwrap_or(&0.0));
+                Some(FpsSessionSummary {
+                    total_frames,
+                    fps_avg,
+                    fps_p10: metrics.get("fps").map(|s| s.p10).unwrap_or(0.0),
+                    fps_med: metrics.get("fps").map(|s| s.med).unwrap_or(0.0),
+                    fps_1pct_low: if p99 > 0.01 { round1(1000.0 / p99) } else { 0.0 },
+                    fps_0_1pct_low: if max_ms > 0.01 { round1(1000.0 / max_ms) } else { 0.0 },
+                    frametime_ms_avg: avg_ms,
+                    frametime_ms_p95: p95,
+                    frametime_ms_p99: p99,
+                    frametime_ms_max: max_ms,
+                    hitches_50ms: win.iter().filter(|s| s.frame_ms_max_d >= 500).count() as u64,
+                    hitches_100ms: win.iter().filter(|s| s.frame_ms_max_d >= 1000).count() as u64,
+                    dropped_ring_events: 0,
+                })
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut throttle_pct = BTreeMap::new();
     if m & CH_GPU_EXT != 0 && n > 0 {
@@ -289,6 +376,7 @@ pub fn build_summary(
         samples: n,
         vmon_bytes: data.file_bytes,
         bytes_per_sample,
+        fps: fps_summary,
         metrics,
         throttle_pct,
         session_drift,
@@ -321,6 +409,9 @@ fn check_deviation(anchor: &Sample, cur: &Sample, mask: u32, tol: &Tolerances) -
     }
     if mask & CH_CPU != 0 {
         chk("cpu", anchor.target_cpu_dpct as f64 / 10.0, cur.target_cpu_dpct as f64 / 10.0, tol.cpu_pct, "%");
+    }
+    if mask & CH_FPS != 0 && (anchor.fps_dfps > 0 || cur.fps_dfps > 0) {
+        chk("fps", anchor.fps_dfps as f64 / 10.0, cur.fps_dfps as f64 / 10.0, tol.fps, "fps");
     }
     r
 }
@@ -372,11 +463,20 @@ pub fn write_compact_csv(
 ) -> Result<CompactStats, String> {
     let file = File::create(out_path).map_err(|e| format!("create compact csv failed: {e}"))?;
     let mut w = BufWriter::with_capacity(64 * 1024, file);
-    writeln!(
-        w,
-        "kind,start_s,end_s,duration_s,samples,card_used_mb,adapter_ded_mb,target_local_mb,target_shared_mb,other_local_mb,gpu_util_pct,temp_c,power_w,gpu_clock_mhz,target_ram_ws_mb,sys_ram_avail_mb,target_cpu_pct,vram_drift_mb,top_others,trigger_reason"
-    )
-    .map_err(|e| e.to_string())?;
+    let has_fps = data.channel_mask & CH_FPS != 0;
+    if has_fps {
+        writeln!(
+            w,
+            "kind,start_s,end_s,duration_s,samples,card_used_mb,adapter_ded_mb,target_local_mb,target_shared_mb,other_local_mb,gpu_util_pct,temp_c,power_w,gpu_clock_mhz,target_ram_ws_mb,sys_ram_avail_mb,target_cpu_pct,vram_drift_mb,fps,frame_ms_max,top_others,trigger_reason"
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        writeln!(
+            w,
+            "kind,start_s,end_s,duration_s,samples,card_used_mb,adapter_ded_mb,target_local_mb,target_shared_mb,other_local_mb,gpu_util_pct,temp_c,power_w,gpu_clock_mhz,target_ram_ws_mb,sys_ram_avail_mb,target_cpu_pct,vram_drift_mb,top_others,trigger_reason"
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     let samples = &data.samples;
     if samples.is_empty() {
@@ -424,31 +524,61 @@ pub fn write_compact_csv(
         let top = latest_top_others(&data.events, last.t_ms).replace('"', "'");
         let rclean = reason.replace('"', "'");
 
-        writeln!(
-            w,
-            "{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",\"{}\"",
-            kind,
-            first.t_ms as f64 / 1000.0,
-            last.t_ms as f64 / 1000.0,
-            dur,
-            n,
-            fmt_range(s.iter().map(|x| x.card_used_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.adapter_ded_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.target_local_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.target_shared_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.other_local_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.gpu_util_pct as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.temp_c as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.power_dw as f64 / 10.0).collect(), 1),
-            fmt_range(s.iter().map(|x| x.gpu_clock_mhz as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.target_ram_ws_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.sys_ram_avail_mb as f64).collect(), 0),
-            fmt_range(s.iter().map(|x| x.target_cpu_dpct as f64 / 10.0).collect(), 1),
-            vdrift,
-            top,
-            rclean
-        )
-        .map_err(|e| e.to_string())
+        if has_fps {
+            writeln!(
+                w,
+                "{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",\"{}\"",
+                kind,
+                first.t_ms as f64 / 1000.0,
+                last.t_ms as f64 / 1000.0,
+                dur,
+                n,
+                fmt_range(s.iter().map(|x| x.card_used_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.adapter_ded_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_local_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_shared_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.other_local_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.gpu_util_pct as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.temp_c as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.power_dw as f64 / 10.0).collect(), 1),
+                fmt_range(s.iter().map(|x| x.gpu_clock_mhz as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_ram_ws_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.sys_ram_avail_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_cpu_dpct as f64 / 10.0).collect(), 1),
+                vdrift,
+                fmt_range(s.iter().map(|x| x.fps_dfps as f64 / 10.0).collect(), 1),
+                fmt_range(s.iter().map(|x| x.frame_ms_max_d as f64 / 10.0).collect(), 1),
+                top,
+                rclean
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            writeln!(
+                w,
+                "{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",\"{}\"",
+                kind,
+                first.t_ms as f64 / 1000.0,
+                last.t_ms as f64 / 1000.0,
+                dur,
+                n,
+                fmt_range(s.iter().map(|x| x.card_used_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.adapter_ded_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_local_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_shared_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.other_local_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.gpu_util_pct as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.temp_c as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.power_dw as f64 / 10.0).collect(), 1),
+                fmt_range(s.iter().map(|x| x.gpu_clock_mhz as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_ram_ws_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.sys_ram_avail_mb as f64).collect(), 0),
+                fmt_range(s.iter().map(|x| x.target_cpu_dpct as f64 / 10.0).collect(), 1),
+                vdrift,
+                top,
+                rclean
+            )
+            .map_err(|e| e.to_string())
+        }
     };
 
     for cur in samples {
@@ -497,40 +627,82 @@ pub fn write_slice_csv<W: Write>(
     mut out: W,
 ) -> Result<usize, String> {
     let win = filter_window(&data.samples, from_s, to_s);
-    writeln!(
-        out,
-        "timestamp,t_ms,card_used_mb,adapter_ded_mb,target_local_mb,target_shared_mb,other_local_mb,other_shared_mb,gpu_util_pct,mem_util_pct,temp_c,power_w,gpu_clock_mhz,throttle_mask,pcie_tx_kb,pcie_rx_kb,sys_ram_avail_mb,target_ram_ws_mb,target_ram_pm_mb,target_handles,target_cpu_pct"
-    )
-    .map_err(|e| e.to_string())?;
+    let has_fps = data.channel_mask & CH_FPS != 0;
+    if has_fps {
+        writeln!(
+            out,
+            "timestamp,t_ms,card_used_mb,adapter_ded_mb,target_local_mb,target_shared_mb,other_local_mb,other_shared_mb,gpu_util_pct,mem_util_pct,temp_c,power_w,gpu_clock_mhz,throttle_mask,pcie_tx_kb,pcie_rx_kb,sys_ram_avail_mb,target_ram_ws_mb,target_ram_pm_mb,target_handles,target_cpu_pct,fps,frame_ms_avg,frame_ms_max,presents"
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        writeln!(
+            out,
+            "timestamp,t_ms,card_used_mb,adapter_ded_mb,target_local_mb,target_shared_mb,other_local_mb,other_shared_mb,gpu_util_pct,mem_util_pct,temp_c,power_w,gpu_clock_mhz,throttle_mask,pcie_tx_kb,pcie_rx_kb,sys_ram_avail_mb,target_ram_ws_mb,target_ram_pm_mb,target_handles,target_cpu_pct"
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     for s in &win {
         let ts = format_epoch_ms(data.meta.start_epoch_ms + s.t_ms as i64);
-        writeln!(
-            out,
-            "{},{},{},{},{},{},{},{},{},{},{},{:.1},{},0x{:x},{},{},{},{},{},{},{:.1}",
-            ts,
-            s.t_ms,
-            s.card_used_mb,
-            s.adapter_ded_mb,
-            s.target_local_mb,
-            s.target_shared_mb,
-            s.other_local_mb,
-            s.other_shared_mb,
-            s.gpu_util_pct,
-            s.mem_util_pct,
-            s.temp_c,
-            s.power_dw as f64 / 10.0,
-            s.gpu_clock_mhz,
-            s.throttle_mask,
-            s.pcie_tx_kb,
-            s.pcie_rx_kb,
-            s.sys_ram_avail_mb,
-            s.target_ram_ws_mb,
-            s.target_ram_pm_mb,
-            s.target_handles,
-            s.target_cpu_dpct as f64 / 10.0
-        )
-        .map_err(|e| e.to_string())?;
+        if has_fps {
+            writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{},{},{:.1},{},0x{:x},{},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{}",
+                ts,
+                s.t_ms,
+                s.card_used_mb,
+                s.adapter_ded_mb,
+                s.target_local_mb,
+                s.target_shared_mb,
+                s.other_local_mb,
+                s.other_shared_mb,
+                s.gpu_util_pct,
+                s.mem_util_pct,
+                s.temp_c,
+                s.power_dw as f64 / 10.0,
+                s.gpu_clock_mhz,
+                s.throttle_mask,
+                s.pcie_tx_kb,
+                s.pcie_rx_kb,
+                s.sys_ram_avail_mb,
+                s.target_ram_ws_mb,
+                s.target_ram_pm_mb,
+                s.target_handles,
+                s.target_cpu_dpct as f64 / 10.0,
+                s.fps_dfps as f64 / 10.0,
+                s.frame_ms_avg_d as f64 / 10.0,
+                s.frame_ms_max_d as f64 / 10.0,
+                s.present_count
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{},{},{:.1},{},0x{:x},{},{},{},{},{},{},{:.1}",
+                ts,
+                s.t_ms,
+                s.card_used_mb,
+                s.adapter_ded_mb,
+                s.target_local_mb,
+                s.target_shared_mb,
+                s.other_local_mb,
+                s.other_shared_mb,
+                s.gpu_util_pct,
+                s.mem_util_pct,
+                s.temp_c,
+                s.power_dw as f64 / 10.0,
+                s.gpu_clock_mhz,
+                s.throttle_mask,
+                s.pcie_tx_kb,
+                s.pcie_rx_kb,
+                s.sys_ram_avail_mb,
+                s.target_ram_ws_mb,
+                s.target_ram_pm_mb,
+                s.target_handles,
+                s.target_cpu_dpct as f64 / 10.0
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(win.len())

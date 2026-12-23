@@ -1,4 +1,4 @@
-use crate::storage::codec::{CH_ALL, CH_CPU, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC};
+use crate::storage::codec::{CH_ALL, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -87,9 +87,13 @@ pub struct RecordArgs {
     #[arg(long, value_enum, default_value_t = Profile::Full)]
     pub profile: Profile,
 
-    /// Explicit comma-separated channels: gpu,gpu_ext,vram_proc,ram,cpu (overrides --profile)
+    /// Explicit comma-separated channels: gpu,gpu_ext,vram_proc,ram,cpu,fps (overrides --profile)
     #[arg(long)]
     pub channels: Option<String>,
+
+    /// Explicitly disable ETW FPS monitoring (zero ETW session, zero background thread)
+    #[arg(long)]
+    pub no_fps: bool,
 
     /// GPU index for NVML (default 0)
     #[arg(long, default_value_t = 0)]
@@ -123,7 +127,7 @@ pub struct RecordArgs {
     #[arg(long)]
     pub no_compact: bool,
 
-    /// Override compact deadband tolerances, e.g. vram=48,card=64,gpu=10,ram=256
+    /// Override compact deadband tolerances, e.g. vram=48,card=64,gpu=10,ram=256,fps=6
     #[arg(long)]
     pub tol: Option<String>,
 
@@ -195,6 +199,7 @@ pub fn resolve_channel_mask(profile: Profile, channels: &Option<String>) -> Resu
                 "vram_proc" | "vram" => mask |= CH_VRAM_PROC,
                 "ram" => mask |= CH_RAM,
                 "cpu" => mask |= CH_CPU,
+                "fps" => mask |= CH_FPS,
                 "all" => mask |= CH_ALL,
                 other => return Err(format!("unknown channel '{other}'")),
             }
@@ -218,5 +223,6 @@ pub fn channel_mask_names(mask: u32) -> Vec<&'static str> {
     if mask & CH_VRAM_PROC != 0 { v.push("vram_proc"); }
     if mask & CH_RAM != 0 { v.push("ram"); }
     if mask & CH_CPU != 0 { v.push("cpu"); }
+    if mask & CH_FPS != 0 { v.push("fps"); }
     v
 }

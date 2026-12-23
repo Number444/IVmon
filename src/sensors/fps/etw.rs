@@ -1,0 +1,447 @@
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_NO_SYSTEM_RESOURCES, ERROR_SUCCESS,
+};
+use windows_sys::Win32::System::Diagnostics::Etw::{
+    CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
+    CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_EVENT_ID,
+    EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+    PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+// Microsoft-Windows-DXGI: {CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}
+const GUID_DXGI: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
+const DXGI_EVENT_PRESENT_START: u16 = 42;
+const DXGI_EVENT_PRESENT_MPO_START: u16 = 55;
+
+// Microsoft-Windows-D3D9: {783ACA0A-790E-4D7F-8451-AA850511C6B9}
+const GUID_D3D9: GUID = GUID::from_u128(0x783aca0a_790e_4d7f_8451_aa850511c6b9);
+const D3D9_EVENT_PRESENT_START: u16 = 1;
+
+const INVALID_PROCESSTRACE_HANDLE_VAL: u64 = u64::MAX;
+
+/// Power-of-2 lock-free SPSC ring buffer (~12 KB fixed memory, 0 heap allocs on hot path).
+const RING_CAP: usize = 1024;
+const RING_MASK: usize = RING_CAP - 1;
+
+pub struct SpscFrameRing {
+    qpc: [AtomicU64; RING_CAP],
+    pid: [AtomicU32; RING_CAP],
+    head: AtomicUsize, // written only by ETW producer thread
+    tail: AtomicUsize, // written only by main consumer thread
+    dropped: AtomicU64,
+}
+
+impl SpscFrameRing {
+    pub fn new() -> Box<Self> {
+        // Heap-allocate once at startup so we never blow stack space
+        let qpc = std::array::from_fn(|_| AtomicU64::new(0));
+        let pid = std::array::from_fn(|_| AtomicU32::new(0));
+        Box::new(Self {
+            qpc,
+            pid,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn push(&self, ts_qpc: u64, proc_id: u32) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= RING_CAP {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let slot = head & RING_MASK;
+        self.qpc[slot].store(ts_qpc, Ordering::Relaxed);
+        self.pid[slot].store(proc_id, Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Drain all currently available `(qpc, pid)` pairs into `cb`.
+    #[inline]
+    pub fn drain<F: FnMut(u64, u32)>(&self, mut cb: F) {
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        while tail != head {
+            let slot = tail & RING_MASK;
+            let ts = self.qpc[slot].load(Ordering::Relaxed);
+            let pid = self.pid[slot].load(Ordering::Relaxed);
+            cb(ts, pid);
+            tail = tail.wrapping_add(1);
+        }
+        self.tail.store(tail, Ordering::Release);
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+pub struct EtwSharedContext {
+    pub target_pid: AtomicU32, // 0 = system-wide (accept all PIDs)
+    pub stopping: AtomicBool,
+    pub runtime_failed: AtomicBool,
+    pub runtime_error: Mutex<Option<String>>,
+    pub ring: Box<SpscFrameRing>,
+}
+
+impl EtwSharedContext {
+    pub fn new(initial_pid: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            target_pid: AtomicU32::new(initial_pid.unwrap_or(0)),
+            stopping: AtomicBool::new(false),
+            runtime_failed: AtomicBool::new(false),
+            runtime_error: Mutex::new(None),
+            ring: SpscFrameRing::new(),
+        })
+    }
+}
+
+#[inline]
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// Hot-path ETW callback: 0 heap allocations, 0 locks.
+unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
+    if record.is_null() {
+        return;
+    }
+    let rec = &*record;
+    if rec.UserContext.is_null() {
+        return;
+    }
+    let ctx = &*(rec.UserContext as *const EtwSharedContext);
+    if ctx.stopping.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // Fast PID filter first (~2 ns for non-target processes)
+    let pid = rec.EventHeader.ProcessId;
+    let tpid = ctx.target_pid.load(Ordering::Relaxed);
+    if tpid != 0 && pid != tpid {
+        return;
+    }
+
+    let id = rec.EventHeader.EventDescriptor.Id;
+    let prov = &rec.EventHeader.ProviderId;
+    let is_present = (guid_eq(prov, &GUID_DXGI)
+        && (id == DXGI_EVENT_PRESENT_START || id == DXGI_EVENT_PRESENT_MPO_START))
+        || (guid_eq(prov, &GUID_D3D9) && id == D3D9_EVENT_PRESENT_START);
+
+    if is_present {
+        let ts = rec.EventHeader.TimeStamp as u64;
+        ctx.ring.push(ts, pid);
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Build an `EVENT_TRACE_PROPERTIES` buffer with trailing space for the session name.
+fn build_trace_properties(name_wide_len: usize) -> Vec<u8> {
+    let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
+    let name_bytes = name_wide_len * size_of::<u16>();
+    let total_size = props_size + name_bytes + 64;
+    let mut buf = vec![0u8; total_size];
+    unsafe {
+        let props = &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+        props.Wnode.BufferSize = total_size as u32;
+        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        props.Wnode.ClientContext = 1; // QPC clock resolution
+        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        // Phase 2 tight buffer tuning: ~64-128 KB total kernel/user footprint
+        props.BufferSize = 16; // 16 KB per buffer
+        props.MinimumBuffers = 2;
+        props.MaximumBuffers = 4;
+        props.FlushTimer = 1; // 1s max flush latency
+        props.LoggerNameOffset = props_size as u32;
+    }
+    buf
+}
+
+/// Enable a provider with kernel-side Event ID filtering (falls back to unfiltered if OS rejects filter).
+unsafe fn enable_provider_filtered(
+    session_handle: CONTROLTRACE_HANDLE,
+    provider_guid: &GUID,
+    event_ids: &[u16],
+) -> u32 {
+    // Layout of EVENT_FILTER_EVENT_ID with N u16 IDs:
+    //   FilterIn: u8 (1), Reserved: u8 (0), Count: u16 (N), Events: [u16; N]
+    let filter_bytes_len = 4 + event_ids.len() * 2;
+    let mut filter_buf = vec![0u8; filter_bytes_len.max(size_of::<EVENT_FILTER_EVENT_ID>())];
+    filter_buf[0] = 1; // FilterIn = TRUE (allow only listed IDs)
+    filter_buf[1] = 0;
+    let cnt_bytes = (event_ids.len() as u16).to_le_bytes();
+    filter_buf[2] = cnt_bytes[0];
+    filter_buf[3] = cnt_bytes[1];
+    for (i, &id) in event_ids.iter().enumerate() {
+        let b = id.to_le_bytes();
+        filter_buf[4 + i * 2] = b[0];
+        filter_buf[4 + i * 2 + 1] = b[1];
+    }
+
+    let mut desc = EVENT_FILTER_DESCRIPTOR {
+        Ptr: filter_buf.as_ptr() as u64,
+        Size: filter_bytes_len as u32,
+        Type: EVENT_FILTER_TYPE_EVENT_ID,
+    };
+
+    let mut params: ENABLE_TRACE_PARAMETERS = zeroed();
+    params.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+    params.EnableFilterDesc = &mut desc;
+    params.FilterDescCount = 1;
+
+    let rc = EnableTraceEx2(
+        session_handle,
+        provider_guid,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        TRACE_LEVEL_INFORMATION as u8,
+        0xFFFFFFFFFFFFFFFF,
+        0,
+        0,
+        &params,
+    );
+    if rc == ERROR_SUCCESS {
+        return rc;
+    }
+
+    // Fallback: enable without kernel Event-ID filter (callback still filters IDs)
+    EnableTraceEx2(
+        session_handle,
+        provider_guid,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        TRACE_LEVEL_INFORMATION as u8,
+        0xFFFFFFFFFFFFFFFF,
+        0,
+        0,
+        std::ptr::null(),
+    )
+}
+
+pub fn format_etw_error(code: u32) -> String {
+    match code {
+        ERROR_ACCESS_DENIED => {
+            "ETW access denied (ERROR_ACCESS_DENIED=5): run as Administrator or add current user to 'Performance Log Users' (net localgroup \"Performance Log Users\" %USERNAME% /add) and re-login".to_string()
+        }
+        ERROR_NO_SYSTEM_RESOURCES => {
+            "ETW session limit reached (ERROR_NO_SYSTEM_RESOURCES=1450): close unused trace sessions".to_string()
+        }
+        other => format!("ETW Win32 error code {other}"),
+    }
+}
+
+pub fn query_qpc_freq() -> u64 {
+    let mut f = 0i64;
+    unsafe {
+        QueryPerformanceFrequency(&mut f);
+    }
+    (f as u64).max(1)
+}
+
+pub fn query_qpc_now() -> u64 {
+    let mut c = 0i64;
+    unsafe {
+        QueryPerformanceCounter(&mut c);
+    }
+    c as u64
+}
+
+/// Fast, residue-free ETW capability probe for `ivmon capabilities`.
+pub fn probe_etw_access() -> Result<(), String> {
+    let name = format!("IVmon-FPS-Probe-{}", std::process::id());
+    let wide = to_wide_null(&name);
+    let mut props_buf = build_trace_properties(wide.len());
+    let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+
+    unsafe {
+        // Pre-stop any stale probe with same PID
+        let _ = ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            wide.as_ptr(),
+            props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+        props_buf = build_trace_properties(wide.len());
+        let rc = StartTraceW(
+            &mut handle,
+            wide.as_ptr(),
+            props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(format_etw_error(rc));
+        }
+        // Immediately stop so zero kernel resources remain
+        let mut stop_buf = build_trace_properties(wide.len());
+        let _ = ControlTraceW(
+            handle,
+            wide.as_ptr(),
+            stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+    Ok(())
+}
+
+pub struct EtwSession {
+    session_name_wide: Vec<u16>,
+    control_handle: CONTROLTRACE_HANDLE,
+    trace_handle: PROCESSTRACE_HANDLE,
+    pub ctx: Arc<EtwSharedContext>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EtwSession {
+    pub fn start(initial_pid: Option<u32>) -> Result<Self, String> {
+        let name = format!("IVmon-FPS-ETW-{}", std::process::id());
+        let wide = to_wide_null(&name);
+        let mut props_buf = build_trace_properties(wide.len());
+        let mut control_handle = CONTROLTRACE_HANDLE { Value: 0 };
+
+        unsafe {
+            let mut rc = StartTraceW(
+                &mut control_handle,
+                wide.as_ptr(),
+                props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            );
+            if rc == ERROR_ALREADY_EXISTS {
+                // Clean up stale session with same name and retry once
+                let mut stop_buf = build_trace_properties(wide.len());
+                let _ = ControlTraceW(
+                    CONTROLTRACE_HANDLE { Value: 0 },
+                    wide.as_ptr(),
+                    stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                props_buf = build_trace_properties(wide.len());
+                rc = StartTraceW(
+                    &mut control_handle,
+                    wide.as_ptr(),
+                    props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                );
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(format_etw_error(rc));
+            }
+
+            // Enable DXGI (Present + MPO Present) and D3D9 (Present) with kernel Event-ID filtering
+            let rc_dxgi = enable_provider_filtered(
+                control_handle,
+                &GUID_DXGI,
+                &[DXGI_EVENT_PRESENT_START, DXGI_EVENT_PRESENT_MPO_START],
+            );
+            let rc_d3d9 =
+                enable_provider_filtered(control_handle, &GUID_D3D9, &[D3D9_EVENT_PRESENT_START]);
+
+            if rc_dxgi != ERROR_SUCCESS && rc_d3d9 != ERROR_SUCCESS {
+                let mut stop_buf = build_trace_properties(wide.len());
+                let _ = ControlTraceW(
+                    control_handle,
+                    wide.as_ptr(),
+                    stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                return Err(format!(
+                    "failed to enable DXGI ({}) and D3D9 ({}) ETW providers",
+                    format_etw_error(rc_dxgi),
+                    format_etw_error(rc_d3d9)
+                ));
+            }
+
+            let ctx = EtwSharedContext::new(initial_pid);
+            // Keep a raw pointer to Arc-managed EtwSharedContext (owned by both EtwSession and thread)
+            let ctx_ptr = Arc::as_ptr(&ctx) as *mut c_void;
+
+            let mut logfile: EVENT_TRACE_LOGFILEW = zeroed();
+            logfile.LoggerName = wide.as_ptr() as *mut u16;
+            logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+                | PROCESS_TRACE_MODE_EVENT_RECORD
+                | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+            logfile.Anonymous2.EventRecordCallback = Some(etw_event_record_callback);
+            logfile.Context = ctx_ptr;
+
+            let trace_handle = OpenTraceW(&mut logfile);
+            if trace_handle.Value == INVALID_PROCESSTRACE_HANDLE_VAL {
+                let mut stop_buf = build_trace_properties(wide.len());
+                let _ = ControlTraceW(
+                    control_handle,
+                    wide.as_ptr(),
+                    stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                return Err("OpenTraceW failed for realtime ETW FPS session".to_string());
+            }
+
+            let thread_ctx = ctx.clone();
+            let th_handle_val = trace_handle.Value;
+            let thread = thread::Builder::new()
+                .name("ivmon-etw-fps".to_string())
+                .spawn(move || {
+                    let h = PROCESSTRACE_HANDLE {
+                        Value: th_handle_val,
+                    };
+                    let rc = ProcessTrace(&h, 1, std::ptr::null(), std::ptr::null());
+                    if rc != ERROR_SUCCESS && !thread_ctx.stopping.load(Ordering::Acquire) {
+                        if let Ok(mut guard) = thread_ctx.runtime_error.lock() {
+                            *guard = Some(format!(
+                                "ETW ProcessTrace exited unexpectedly: {}",
+                                format_etw_error(rc)
+                            ));
+                        }
+                        thread_ctx.runtime_failed.store(true, Ordering::Release);
+                    }
+                })
+                .map_err(|e| {
+                    let _ = CloseTrace(trace_handle);
+                    let mut stop_buf = build_trace_properties(wide.len());
+                    let _ = ControlTraceW(
+                        control_handle,
+                        wide.as_ptr(),
+                        stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                    format!("failed to spawn ETW consumer thread: {e}")
+                })?;
+
+            Ok(Self {
+                session_name_wide: wide,
+                control_handle,
+                trace_handle,
+                ctx,
+                thread: Some(thread),
+            })
+        }
+    }
+}
+
+impl Drop for EtwSession {
+    fn drop(&mut self) {
+        self.ctx.stopping.store(true, Ordering::Release);
+        unsafe {
+            let mut stop_buf = build_trace_properties(self.session_name_wide.len());
+            let _ = ControlTraceW(
+                self.control_handle,
+                self.session_name_wide.as_ptr(),
+                stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+            let _ = CloseTrace(self.trace_handle);
+        }
+        if let Some(th) = self.thread.take() {
+            let _ = th.join();
+        }
+    }
+}

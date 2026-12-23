@@ -1,6 +1,6 @@
 [package]
 name = "ivmon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Ultra-lightweight, high-frequency Windows hardware & process telemetry black-box for AI Agents"
@@ -26,11 +26,13 @@ features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
 ]
 
 [profile.release]

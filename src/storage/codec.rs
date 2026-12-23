@@ -11,7 +11,8 @@ pub const CH_GPU_EXT: u32 = 1 << 1;
 pub const CH_VRAM_PROC: u32 = 1 << 2;
 pub const CH_RAM: u32 = 1 << 3;
 pub const CH_CPU: u32 = 1 << 4;
-pub const CH_ALL: u32 = CH_GPU | CH_GPU_EXT | CH_VRAM_PROC | CH_RAM | CH_CPU;
+pub const CH_FPS: u32 = 1 << 5;
+pub const CH_ALL: u32 = CH_GPU | CH_GPU_EXT | CH_VRAM_PROC | CH_RAM | CH_CPU | CH_FPS;
 
 const TAG_SAMPLE_BLOCK: u8 = 0x01;
 const TAG_EVENT_BLOCK: u8 = 0x02;
@@ -59,6 +60,11 @@ pub struct Sample {
     pub target_handles: u32,
     // CH_CPU
     pub target_cpu_dpct: u32,
+    // CH_FPS
+    pub fps_dfps: u32,
+    pub frame_ms_avg_d: u32,
+    pub frame_ms_max_d: u32,
+    pub present_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +229,12 @@ impl VmonWriter {
         if m & CH_CPU != 0 {
             encode_column(samples, |s| s.target_cpu_dpct, &mut self.raw_scratch);
         }
+        if m & CH_FPS != 0 {
+            encode_column(samples, |s| s.fps_dfps, &mut self.raw_scratch);
+            encode_column(samples, |s| s.frame_ms_avg_d, &mut self.raw_scratch);
+            encode_column(samples, |s| s.frame_ms_max_d, &mut self.raw_scratch);
+            encode_column(samples, |s| s.present_count, &mut self.raw_scratch);
+        }
 
         let compressed = zstd::bulk::compress(&self.raw_scratch, self.zstd_level)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -379,6 +391,12 @@ pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
             if channel_mask & CH_CPU != 0 {
                 read_col!(target_cpu_dpct);
             }
+            if channel_mask & CH_FPS != 0 {
+                read_col!(fps_dfps);
+                read_col!(frame_ms_avg_d);
+                read_col!(frame_ms_max_d);
+                read_col!(present_count);
+            }
 
             samples.extend(block);
             sample_blocks += 1;
@@ -427,4 +445,67 @@ pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
         event_blocks,
         file_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_with_and_without_ch_fps() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.2.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: "2026-12-23 16:00:00.000".to_string(),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game".to_string()),
+            target_pid: Some(42),
+            gpu_name: Some("RTX 4060".to_string()),
+            card_total_mb: 8192,
+            luid: None,
+            zstd_level: 3,
+        };
+
+        let sample = Sample {
+            t_ms: 100,
+            dt_ms: 100,
+            card_used_mb: 4200,
+            fps_dfps: 602,
+            frame_ms_avg_d: 166,
+            frame_ms_max_d: 215,
+            present_count: 6,
+            ..Default::default()
+        };
+
+        // 1. With CH_FPS enabled
+        let p_fps = dir.join("ivmon_test_ch_fps.vmon");
+        {
+            let mut w = VmonWriter::create(&p_fps, CH_GPU | CH_FPS, &meta, 3).unwrap();
+            w.write_sample_block(&[sample]).unwrap();
+        }
+        let d_fps = read_vmon(&p_fps).unwrap();
+        assert_eq!(d_fps.samples.len(), 1);
+        assert_eq!(d_fps.samples[0].fps_dfps, 602);
+        assert_eq!(d_fps.samples[0].frame_ms_avg_d, 166);
+        assert_eq!(d_fps.samples[0].frame_ms_max_d, 215);
+        assert_eq!(d_fps.samples[0].present_count, 6);
+        let _ = std::fs::remove_file(&p_fps);
+
+        // 2. Without CH_FPS (v0.1.0 compatibility)
+        let p_nofps = dir.join("ivmon_test_no_fps.vmon");
+        {
+            let mut w = VmonWriter::create(&p_nofps, CH_GPU, &meta, 3).unwrap();
+            w.write_sample_block(&[sample]).unwrap();
+        }
+        let d_nofps = read_vmon(&p_nofps).unwrap();
+        assert_eq!(d_nofps.samples.len(), 1);
+        assert_eq!(d_nofps.samples[0].card_used_mb, 4200);
+        assert_eq!(d_nofps.samples[0].fps_dfps, 0);
+        let _ = std::fs::remove_file(&p_nofps);
+    }
 }
