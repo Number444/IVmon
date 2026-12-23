@@ -10,14 +10,14 @@ use crate::sensors::nvml::NvmlSensor;
 use crate::sensors::pdh::PdhGpuSensor;
 use crate::sensors::proc::{
     find_pid_by_name, get_logical_cpu_count, get_self_memory_mb, get_sys_ram_avail_mb,
-    TargetProcessHandle,
+    trim_working_set, TargetProcessHandle,
 };
 use crate::storage::analyze::{
     build_summary, format_epoch_ms, write_compact_csv, write_slice_csv, Tolerances,
 };
 use crate::storage::codec::{
-    read_vmon, EventRecord, Sample, VmonData, VmonMeta, VmonWriter, CH_CPU, CH_FPS, CH_GPU,
-    CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
+    encode_samples_columnar, read_vmon, EventRecord, Sample, VmonData, VmonMeta, VmonWriter,
+    CH_ALL, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
 };
 use crate::timer::HighResTimer;
 use chrono::Local;
@@ -92,6 +92,7 @@ fn cmd_bench(samples: usize) {
     let mut pdh = PdhGpuSensor::try_init();
     let mut self_proc = TargetProcessHandle::open(std::process::id());
     let mut fps_sensor = FpsSensor::try_start(Some(std::process::id())).ok();
+    trim_working_set();
 
     let t0 = Instant::now();
     let mut collected = Vec::with_capacity(samples);
@@ -111,11 +112,11 @@ fn cmd_bench(samples: usize) {
             let ns = n.poll(true, false);
             nvml_us += a.elapsed().as_micros();
             s.card_used_mb = ns.card_used_mb;
-            s.gpu_util_pct = ns.gpu_util_pct;
-            s.mem_util_pct = ns.mem_util_pct;
-            s.temp_c = ns.temp_c;
-            s.power_dw = ns.power_dw;
-            s.gpu_clock_mhz = ns.gpu_clock_mhz;
+            s.gpu_util_pct = ns.gpu_util_pct.min(u8::MAX as u32) as u8;
+            s.mem_util_pct = ns.mem_util_pct.min(u8::MAX as u32) as u8;
+            s.temp_c = ns.temp_c.min(u16::MAX as u32) as u16;
+            s.power_dw = ns.power_dw.min(u16::MAX as u32) as u16;
+            s.gpu_clock_mhz = ns.gpu_clock_mhz.min(u16::MAX as u32) as u16;
             s.throttle_mask = ns.throttle_mask;
             s.pcie_tx_kb = ns.pcie_tx_kb;
             s.pcie_rx_kb = ns.pcie_rx_kb;
@@ -138,7 +139,7 @@ fn cmd_bench(samples: usize) {
             s.target_ram_ws_mb = pr.target_ram_ws_mb;
             s.target_ram_pm_mb = pr.target_ram_pm_mb;
             s.target_handles = pr.target_handles;
-            s.target_cpu_dpct = pr.target_cpu_dpct;
+            s.target_cpu_dpct = pr.target_cpu_dpct.min(u16::MAX as u32) as u16;
         }
         if let Some(f) = &mut fps_sensor {
             let a = Instant::now();
@@ -147,29 +148,23 @@ fn cmd_bench(samples: usize) {
             s.fps_dfps = fs.fps_dfps;
             s.frame_ms_avg_d = fs.frame_ms_avg_d;
             s.frame_ms_max_d = fs.frame_ms_max_d;
-            s.present_count = fs.present_count;
+            s.present_count = fs.present_count.min(u16::MAX as u32) as u16;
         }
         collected.push(s);
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Benchmark encode speed & size purely in memory (no temp file needed)
+    // Benchmark real columnar delta+zigzag-varint+zstd encoding with reusable bounded-window Compressor
     let enc_t0 = Instant::now();
-    let mut raw_bytes = Vec::with_capacity(samples * 32);
-    for s in &collected {
-        raw_bytes.extend_from_slice(&s.dt_ms.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.card_used_mb.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.gpu_util_pct.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.temp_c.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.power_dw.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.gpu_clock_mhz.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.adapter_ded_mb.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.target_local_mb.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.other_local_mb.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.sys_ram_avail_mb.to_le_bytes());
-        raw_bytes.extend_from_slice(&s.target_ram_ws_mb.to_le_bytes());
-    }
-    let compressed_bytes = zstd::bulk::compress(&raw_bytes, 6).map(|v| v.len()).unwrap_or(0);
+    let mut raw_bytes = Vec::with_capacity(samples * 16);
+    encode_samples_columnar(&collected, CH_ALL, &mut raw_bytes);
+    let compressed_bytes = zstd::bulk::Compressor::new(6)
+        .and_then(|mut c| {
+            let _ = c.set_parameter(zstd::zstd_safe::CParameter::WindowLog(15));
+            c.compress(&raw_bytes)
+        })
+        .map(|v| v.len())
+        .unwrap_or(0);
     let enc_ms = enc_t0.elapsed().as_secs_f64() * 1000.0;
 
     let (ws_mb, pm_mb) = get_self_memory_mb();
@@ -306,6 +301,8 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
     );
 
     let timer = HighResTimer::new();
+    // Evict cold DLL init pages (nvml.dll / pdh.dll) from physical working set once before entering the 10Hz loop
+    trim_working_set();
     let session_start = Instant::now();
     let max_dur = Duration::from_secs(args.duration);
 
@@ -491,11 +488,11 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
         if let Some(ref n) = nvml {
             let ns = n.poll(channel_mask & CH_GPU_EXT != 0, false);
             sample.card_used_mb = ns.card_used_mb;
-            sample.gpu_util_pct = ns.gpu_util_pct;
-            sample.mem_util_pct = ns.mem_util_pct;
-            sample.temp_c = ns.temp_c;
-            sample.power_dw = ns.power_dw;
-            sample.gpu_clock_mhz = ns.gpu_clock_mhz;
+            sample.gpu_util_pct = ns.gpu_util_pct.min(u8::MAX as u32) as u8;
+            sample.mem_util_pct = ns.mem_util_pct.min(u8::MAX as u32) as u8;
+            sample.temp_c = ns.temp_c.min(u16::MAX as u32) as u16;
+            sample.power_dw = ns.power_dw.min(u16::MAX as u32) as u16;
+            sample.gpu_clock_mhz = ns.gpu_clock_mhz.min(u16::MAX as u32) as u16;
             sample.throttle_mask = ns.throttle_mask;
             sample.pcie_tx_kb = ns.pcie_tx_kb;
             sample.pcie_rx_kb = ns.pcie_rx_kb;
@@ -544,7 +541,7 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
                     last_handles = pr.target_handles;
                 }
                 sample.target_handles = last_handles;
-                sample.target_cpu_dpct = pr.target_cpu_dpct;
+                sample.target_cpu_dpct = pr.target_cpu_dpct.min(u16::MAX as u32) as u16;
             } else if channel_mask & CH_RAM != 0 {
                 sample.sys_ram_avail_mb = get_sys_ram_avail_mb();
             }
@@ -579,7 +576,7 @@ fn cmd_record(args: RecordArgs) -> Result<(), String> {
                 sample.fps_dfps = fs.fps_dfps;
                 sample.frame_ms_avg_d = fs.frame_ms_avg_d;
                 sample.frame_ms_max_d = fs.frame_ms_max_d;
-                sample.present_count = fs.present_count;
+                sample.present_count = fs.present_count.min(u16::MAX as u32) as u16;
                 if fs.frame_ms_max_d >= 1000 {
                     let ev = EventRecord {
                         t_ms,

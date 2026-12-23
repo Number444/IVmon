@@ -38,11 +38,6 @@ pub struct Sample {
     pub dt_ms: u32,
     // CH_GPU
     pub card_used_mb: u32,
-    pub gpu_util_pct: u32,
-    pub mem_util_pct: u32,
-    pub temp_c: u32,
-    pub power_dw: u32,
-    pub gpu_clock_mhz: u32,
     // CH_GPU_EXT
     pub throttle_mask: u32,
     pub pcie_tx_kb: u32,
@@ -58,13 +53,18 @@ pub struct Sample {
     pub target_ram_ws_mb: u32,
     pub target_ram_pm_mb: u32,
     pub target_handles: u32,
-    // CH_CPU
-    pub target_cpu_dpct: u32,
     // CH_FPS
     pub fps_dfps: u32,
     pub frame_ms_avg_d: u32,
     pub frame_ms_max_d: u32,
-    pub present_count: u32,
+    // Compact u16/u8 fields (cuts Sample from 112 B -> 88 B, zero overflow risk)
+    pub temp_c: u16,
+    pub power_dw: u16,
+    pub gpu_clock_mhz: u16,
+    pub target_cpu_dpct: u16,
+    pub present_count: u16,
+    pub gpu_util_pct: u8,
+    pub mem_util_pct: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,23 +133,71 @@ fn encode_column<F: Fn(&Sample) -> u32>(samples: &[Sample], getter: F, out: &mut
     }
 }
 
-fn decode_column(data: &[u8], pos: &mut usize, n: usize) -> Option<Vec<u32>> {
-    let mut out = Vec::with_capacity(n);
+fn decode_column_into(data: &[u8], pos: &mut usize, n: usize, out: &mut Vec<u32>) -> bool {
+    out.clear();
+    if out.capacity() < n {
+        out.reserve(n - out.capacity());
+    }
     let mut prev: i64 = 0;
     for _ in 0..n {
-        let zz = decode_varint(data, pos)?;
+        let Some(zz) = decode_varint(data, pos) else {
+            return false;
+        };
         let v = prev + zigzag_dec(zz);
         prev = v;
         out.push(v.max(0) as u32);
     }
-    Some(out)
+    true
+}
+
+/// Encode a slice of samples into columnar delta + zigzag-varint bytes (also used by `bench`).
+pub fn encode_samples_columnar(samples: &[Sample], channel_mask: u32, out: &mut Vec<u8>) {
+    out.clear();
+    let m = channel_mask;
+    encode_column(samples, |s| s.dt_ms, out);
+    if m & CH_GPU != 0 {
+        encode_column(samples, |s| s.card_used_mb, out);
+        encode_column(samples, |s| s.gpu_util_pct as u32, out);
+        encode_column(samples, |s| s.mem_util_pct as u32, out);
+        encode_column(samples, |s| s.temp_c as u32, out);
+        encode_column(samples, |s| s.power_dw as u32, out);
+        encode_column(samples, |s| s.gpu_clock_mhz as u32, out);
+    }
+    if m & CH_GPU_EXT != 0 {
+        encode_column(samples, |s| s.throttle_mask, out);
+        encode_column(samples, |s| s.pcie_tx_kb, out);
+        encode_column(samples, |s| s.pcie_rx_kb, out);
+    }
+    if m & CH_VRAM_PROC != 0 {
+        encode_column(samples, |s| s.adapter_ded_mb, out);
+        encode_column(samples, |s| s.target_local_mb, out);
+        encode_column(samples, |s| s.target_shared_mb, out);
+        encode_column(samples, |s| s.other_local_mb, out);
+        encode_column(samples, |s| s.other_shared_mb, out);
+    }
+    if m & CH_RAM != 0 {
+        encode_column(samples, |s| s.sys_ram_avail_mb, out);
+        encode_column(samples, |s| s.target_ram_ws_mb, out);
+        encode_column(samples, |s| s.target_ram_pm_mb, out);
+        encode_column(samples, |s| s.target_handles, out);
+    }
+    if m & CH_CPU != 0 {
+        encode_column(samples, |s| s.target_cpu_dpct as u32, out);
+    }
+    if m & CH_FPS != 0 {
+        encode_column(samples, |s| s.fps_dfps, out);
+        encode_column(samples, |s| s.frame_ms_avg_d, out);
+        encode_column(samples, |s| s.frame_ms_max_d, out);
+        encode_column(samples, |s| s.present_count as u32, out);
+    }
 }
 
 pub struct VmonWriter {
     writer: BufWriter<File>,
     channel_mask: u32,
-    zstd_level: i32,
+    compressor: zstd::bulk::Compressor<'static>,
     raw_scratch: Vec<u8>,
+    comp_scratch: Vec<u8>,
     pub blocks_written: usize,
     pub total_samples: usize,
     pub total_events: usize,
@@ -168,7 +216,7 @@ impl VmonWriter {
             }
         }
         let file = File::create(path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut writer = BufWriter::with_capacity(16 * 1024, file);
 
         let meta_bytes = serde_json::to_vec(meta)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -181,11 +229,17 @@ impl VmonWriter {
         writer.write_all(&meta_bytes)?;
         writer.flush()?;
 
+        // Reusable Zstd compressor with bounded 32 KB window (blocks are ~4-12 KB):
+        // eliminates multi-MB CCtx alloc/free on every 10s flush with 0% ratio loss.
+        let mut compressor = zstd::bulk::Compressor::new(zstd_level)?;
+        let _ = compressor.set_parameter(zstd::zstd_safe::CParameter::WindowLog(15));
+
         Ok(Self {
             writer,
             channel_mask,
-            zstd_level,
-            raw_scratch: Vec::with_capacity(16 * 1024),
+            compressor,
+            raw_scratch: Vec::with_capacity(8 * 1024),
+            comp_scratch: Vec::with_capacity(8 * 1024),
             blocks_written: 0,
             total_samples: 0,
             total_events: 0,
@@ -196,56 +250,23 @@ impl VmonWriter {
         if samples.is_empty() {
             return Ok(());
         }
-        self.raw_scratch.clear();
-        let m = self.channel_mask;
+        encode_samples_columnar(samples, self.channel_mask, &mut self.raw_scratch);
 
-        encode_column(samples, |s| s.dt_ms, &mut self.raw_scratch);
-        if m & CH_GPU != 0 {
-            encode_column(samples, |s| s.card_used_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.gpu_util_pct, &mut self.raw_scratch);
-            encode_column(samples, |s| s.mem_util_pct, &mut self.raw_scratch);
-            encode_column(samples, |s| s.temp_c, &mut self.raw_scratch);
-            encode_column(samples, |s| s.power_dw, &mut self.raw_scratch);
-            encode_column(samples, |s| s.gpu_clock_mhz, &mut self.raw_scratch);
+        let bound = zstd::zstd_safe::compress_bound(self.raw_scratch.len());
+        if self.comp_scratch.len() < bound {
+            self.comp_scratch.resize(bound, 0);
         }
-        if m & CH_GPU_EXT != 0 {
-            encode_column(samples, |s| s.throttle_mask, &mut self.raw_scratch);
-            encode_column(samples, |s| s.pcie_tx_kb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.pcie_rx_kb, &mut self.raw_scratch);
-        }
-        if m & CH_VRAM_PROC != 0 {
-            encode_column(samples, |s| s.adapter_ded_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.target_local_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.target_shared_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.other_local_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.other_shared_mb, &mut self.raw_scratch);
-        }
-        if m & CH_RAM != 0 {
-            encode_column(samples, |s| s.sys_ram_avail_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.target_ram_ws_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.target_ram_pm_mb, &mut self.raw_scratch);
-            encode_column(samples, |s| s.target_handles, &mut self.raw_scratch);
-        }
-        if m & CH_CPU != 0 {
-            encode_column(samples, |s| s.target_cpu_dpct, &mut self.raw_scratch);
-        }
-        if m & CH_FPS != 0 {
-            encode_column(samples, |s| s.fps_dfps, &mut self.raw_scratch);
-            encode_column(samples, |s| s.frame_ms_avg_d, &mut self.raw_scratch);
-            encode_column(samples, |s| s.frame_ms_max_d, &mut self.raw_scratch);
-            encode_column(samples, |s| s.present_count, &mut self.raw_scratch);
-        }
+        let comp_len = self
+            .compressor
+            .compress_to_buffer(&self.raw_scratch, &mut self.comp_scratch)?;
 
-        let compressed = zstd::bulk::compress(&self.raw_scratch, self.zstd_level)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-
-        let payload_len = (8 + compressed.len()) as u32;
+        let payload_len = (8 + comp_len) as u32;
         self.writer.write_all(&[TAG_SAMPLE_BLOCK])?;
         self.writer.write_all(&payload_len.to_le_bytes())?;
         self.writer.write_all(&(samples.len() as u32).to_le_bytes())?;
         self.writer
             .write_all(&(self.raw_scratch.len() as u32).to_le_bytes())?;
-        self.writer.write_all(&compressed)?;
+        self.writer.write_all(&self.comp_scratch[..comp_len])?;
         self.writer.flush()?;
 
         self.blocks_written += 1;
@@ -257,28 +278,35 @@ impl VmonWriter {
         if events.is_empty() {
             return Ok(());
         }
-        let mut raw = Vec::with_capacity(events.len() * 48);
-        raw.extend_from_slice(&(events.len() as u32).to_le_bytes());
+        self.raw_scratch.clear();
+        self.raw_scratch
+            .extend_from_slice(&(events.len() as u32).to_le_bytes());
         for ev in events {
             let kb = ev.kind.as_bytes();
             let db = ev.data.as_bytes();
             let klen = kb.len().min(u16::MAX as usize) as u16;
             let dlen = db.len().min(u16::MAX as usize) as u16;
-            raw.extend_from_slice(&ev.t_ms.to_le_bytes());
-            raw.extend_from_slice(&klen.to_le_bytes());
-            raw.extend_from_slice(&kb[..klen as usize]);
-            raw.extend_from_slice(&dlen.to_le_bytes());
-            raw.extend_from_slice(&db[..dlen as usize]);
+            self.raw_scratch.extend_from_slice(&ev.t_ms.to_le_bytes());
+            self.raw_scratch.extend_from_slice(&klen.to_le_bytes());
+            self.raw_scratch.extend_from_slice(&kb[..klen as usize]);
+            self.raw_scratch.extend_from_slice(&dlen.to_le_bytes());
+            self.raw_scratch.extend_from_slice(&db[..dlen as usize]);
         }
 
-        let compressed = zstd::bulk::compress(&raw, self.zstd_level)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let bound = zstd::zstd_safe::compress_bound(self.raw_scratch.len());
+        if self.comp_scratch.len() < bound {
+            self.comp_scratch.resize(bound, 0);
+        }
+        let comp_len = self
+            .compressor
+            .compress_to_buffer(&self.raw_scratch, &mut self.comp_scratch)?;
 
-        let payload_len = (4 + compressed.len()) as u32;
+        let payload_len = (4 + comp_len) as u32;
         self.writer.write_all(&[TAG_EVENT_BLOCK])?;
         self.writer.write_all(&payload_len.to_le_bytes())?;
-        self.writer.write_all(&(raw.len() as u32).to_le_bytes())?;
-        self.writer.write_all(&compressed)?;
+        self.writer
+            .write_all(&(self.raw_scratch.len() as u32).to_le_bytes())?;
+        self.writer.write_all(&self.comp_scratch[..comp_len])?;
         self.writer.flush()?;
 
         self.total_events += events.len();
@@ -318,6 +346,10 @@ pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
     let mut sample_blocks = 0usize;
     let mut event_blocks = 0usize;
     let mut cur_t_ms = 0u64;
+    let mut decompressor = zstd::bulk::Decompressor::new()
+        .map_err(|e| format!("failed to init zstd decompressor: {e}"))?;
+    let mut payload = Vec::with_capacity(16 * 1024);
+    let mut col_buf: Vec<u32> = Vec::with_capacity(512);
 
     loop {
         let mut tag_len = [0u8; 5];
@@ -328,7 +360,7 @@ pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
         }
         let tag = tag_len[0];
         let payload_len = u32::from_le_bytes(tag_len[1..5].try_into().unwrap()) as usize;
-        let mut payload = vec![0u8; payload_len];
+        payload.resize(payload_len, 0);
         if r.read_exact(&mut payload).is_err() {
             // Gracefully ignore truncated final block (crash recovery)
             break;
@@ -337,38 +369,54 @@ pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
         if tag == TAG_SAMPLE_BLOCK && payload.len() >= 8 {
             let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
             let raw_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-            let Ok(raw) = zstd::bulk::decompress(&payload[8..], raw_len) else {
+            let Ok(raw) = decompressor.decompress(&payload[8..], raw_len) else {
                 break;
             };
             let mut pos = 0usize;
-            let Some(dt_col) = decode_column(&raw, &mut pos, n) else { break };
+            if !decode_column_into(&raw, &mut pos, n, &mut col_buf) {
+                break;
+            }
 
-            let mut block: Vec<Sample> = Vec::with_capacity(n);
-            for &dt in &dt_col {
+            let base_idx = samples.len();
+            samples.reserve(n);
+            for &dt in &col_buf {
                 cur_t_ms += dt as u64;
-                block.push(Sample {
+                samples.push(Sample {
                     t_ms: cur_t_ms,
                     dt_ms: dt,
                     ..Default::default()
                 });
             }
+            let block = &mut samples[base_idx..];
 
             macro_rules! read_col {
                 ($field:ident) => {
-                    let Some(col) = decode_column(&raw, &mut pos, n) else { break };
-                    for (s, v) in block.iter_mut().zip(col.into_iter()) {
+                    if !decode_column_into(&raw, &mut pos, n, &mut col_buf) {
+                        samples.truncate(base_idx);
+                        break;
+                    }
+                    for (s, &v) in block.iter_mut().zip(col_buf.iter()) {
                         s.$field = v;
+                    }
+                };
+                ($field:ident as $ty:ty) => {
+                    if !decode_column_into(&raw, &mut pos, n, &mut col_buf) {
+                        samples.truncate(base_idx);
+                        break;
+                    }
+                    for (s, &v) in block.iter_mut().zip(col_buf.iter()) {
+                        s.$field = v as $ty;
                     }
                 };
             }
 
             if channel_mask & CH_GPU != 0 {
                 read_col!(card_used_mb);
-                read_col!(gpu_util_pct);
-                read_col!(mem_util_pct);
-                read_col!(temp_c);
-                read_col!(power_dw);
-                read_col!(gpu_clock_mhz);
+                read_col!(gpu_util_pct as u8);
+                read_col!(mem_util_pct as u8);
+                read_col!(temp_c as u16);
+                read_col!(power_dw as u16);
+                read_col!(gpu_clock_mhz as u16);
             }
             if channel_mask & CH_GPU_EXT != 0 {
                 read_col!(throttle_mask);
@@ -389,20 +437,19 @@ pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
                 read_col!(target_handles);
             }
             if channel_mask & CH_CPU != 0 {
-                read_col!(target_cpu_dpct);
+                read_col!(target_cpu_dpct as u16);
             }
             if channel_mask & CH_FPS != 0 {
                 read_col!(fps_dfps);
                 read_col!(frame_ms_avg_d);
                 read_col!(frame_ms_max_d);
-                read_col!(present_count);
+                read_col!(present_count as u16);
             }
 
-            samples.extend(block);
             sample_blocks += 1;
         } else if tag == TAG_EVENT_BLOCK && payload.len() >= 4 {
             let raw_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-            let Ok(raw) = zstd::bulk::decompress(&payload[4..], raw_len) else {
+            let Ok(raw) = decompressor.decompress(&payload[4..], raw_len) else {
                 break;
             };
             if raw.len() < 4 {

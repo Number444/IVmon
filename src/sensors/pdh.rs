@@ -1,9 +1,10 @@
 use crate::sensors::proc::get_process_name_by_pid;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::ptr::null_mut;
 use windows_sys::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW,
+    PdhOpenQueryW, PDH_MORE_DATA, PDH_RAW_COUNTER_ITEM_W,
 };
 
 #[derive(Default, Clone, Debug)]
@@ -25,25 +26,82 @@ pub struct PdhGpuSensor {
     buf_shared: Vec<u8>,
     buf_ded: Vec<u8>,
     pub luid_filter: String,
+    luid_filter_wide: Vec<u16>,
     proc_name_cache: HashMap<u32, String>,
     other_scratch: HashMap<u32, u64>,
+    pairs_scratch: Vec<(u32, u64)>,
+    top_str_scratch: String,
 }
+
+const PID_PREFIX_W: [u16; 4] = [b'p' as u16, b'i' as u16, b'd' as u16, b'_' as u16];
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn wide_ptr_to_string(ptr: *const u16) -> String {
+#[inline]
+unsafe fn wide_slice_from_ptr<'a>(ptr: *const u16) -> &'a [u16] {
     if ptr.is_null() {
-        return String::new();
+        return &[];
     }
-    unsafe {
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    std::slice::from_raw_parts(ptr, len)
+}
+
+fn wide_ptr_to_string(ptr: *const u16) -> String {
+    let slice = unsafe { wide_slice_from_ptr(ptr) };
+    String::from_utf16_lossy(slice)
+}
+
+#[inline]
+fn wide_contains(haystack: &[u16], needle: &[u16]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
         }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        i += 1;
     }
+    false
+}
+
+/// Zero-allocation PID parser for PDH instance names like `pid_12345_luid_0x...`.
+/// Returns `(pid, offset_after_underscore)` so LUID can be checked with an O(1) prefix match.
+#[inline]
+fn wide_extract_pid_and_rest(s: &[u16]) -> Option<(u32, usize)> {
+    if s.len() <= 5 || &s[..4] != &PID_PREFIX_W {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut any = false;
+    for (idx, &c) in s[4..].iter().enumerate() {
+        if c == b'_' as u16 {
+            return if any { Some((val, 4 + idx + 1)) } else { None };
+        }
+        if c >= b'0' as u16 && c <= b'9' as u16 {
+            val = val.checked_mul(10)?.checked_add((c - b'0' as u16) as u32)?;
+            any = true;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+#[inline]
+fn wide_matches_luid_at(s: &[u16], offset: usize, luid: &[u16]) -> bool {
+    if offset + luid.len() <= s.len() && &s[offset..offset + luid.len()] == luid {
+        return true;
+    }
+    wide_contains(&s[offset.min(s.len())..], luid)
 }
 
 fn extract_luid(name: &str) -> Option<&str> {
@@ -60,12 +118,6 @@ fn extract_luid(name: &str) -> Option<&str> {
         }
     }
     Some(rest)
-}
-
-fn extract_pid(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("pid_")?;
-    let end = rest.find('_')?;
-    rest[..end].parse::<u32>().ok()
 }
 
 impl PdhGpuSensor {
@@ -101,30 +153,38 @@ impl PdhGpuSensor {
             c_local,
             c_shared,
             c_adapter_ded,
-            buf_local: vec![0u8; 32 * 1024],
-            buf_shared: vec![0u8; 32 * 1024],
-            buf_ded: vec![0u8; 4 * 1024],
+            buf_local: vec![0u8; 24 * 1024],
+            buf_shared: vec![0u8; 24 * 1024],
+            buf_ded: vec![0u8; 2 * 1024],
             luid_filter: String::new(),
+            luid_filter_wide: Vec::new(),
             proc_name_cache: HashMap::with_capacity(64),
             other_scratch: HashMap::with_capacity(64),
+            pairs_scratch: Vec::with_capacity(64),
+            top_str_scratch: String::with_capacity(96),
         };
         s.resolve_luid(None);
         Some(s)
     }
 
-    fn fetch_array<'a>(
+    fn set_luid_filter(&mut self, luid: String) {
+        self.luid_filter_wide.clear();
+        self.luid_filter_wide.extend(luid.encode_utf16());
+        self.luid_filter = luid;
+    }
+
+    fn fetch_raw_array<'a>(
         counter: isize,
         buf: &'a mut Vec<u8>,
-    ) -> &'a [PDH_FMT_COUNTERVALUE_ITEM_W] {
+    ) -> &'a [PDH_RAW_COUNTER_ITEM_W] {
         let mut size = buf.len() as u32;
         let mut count = 0u32;
         let mut status = unsafe {
-            PdhGetFormattedCounterArrayW(
+            PdhGetRawCounterArrayW(
                 counter,
-                PDH_FMT_LARGE,
                 &mut size,
                 &mut count,
-                buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+                buf.as_mut_ptr() as *mut PDH_RAW_COUNTER_ITEM_W,
             )
         };
         if status == PDH_MORE_DATA {
@@ -132,12 +192,11 @@ impl PdhGpuSensor {
             size = buf.len() as u32;
             count = 0;
             status = unsafe {
-                PdhGetFormattedCounterArrayW(
+                PdhGetRawCounterArrayW(
                     counter,
-                    PDH_FMT_LARGE,
                     &mut size,
                     &mut count,
-                    buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W,
+                    buf.as_mut_ptr() as *mut PDH_RAW_COUNTER_ITEM_W,
                 )
             };
         }
@@ -146,7 +205,7 @@ impl PdhGpuSensor {
         }
         unsafe {
             std::slice::from_raw_parts(
-                buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                buf.as_ptr() as *const PDH_RAW_COUNTER_ITEM_W,
                 count as usize,
             )
         }
@@ -160,14 +219,15 @@ impl PdhGpuSensor {
         }
         // Prefer LUID where target_pid has > 50 MB local VRAM
         if let Some(tpid) = target_pid {
-            let items = Self::fetch_array(self.c_local, &mut self.buf_local);
+            let items = Self::fetch_raw_array(self.c_local, &mut self.buf_local);
             let mut best_val = 50 * 1024 * 1024i64;
             let mut best_luid = String::new();
             for it in items {
-                let val = unsafe { it.FmtValue.Anonymous.largeValue };
+                let val = it.RawValue.FirstValue;
                 if val > best_val {
-                    let name = wide_ptr_to_string(it.szName);
-                    if extract_pid(&name) == Some(tpid) {
+                    let w = unsafe { wide_slice_from_ptr(it.szName) };
+                    if wide_extract_pid_and_rest(w).map(|(p, _)| p) == Some(tpid) {
+                        let name = String::from_utf16_lossy(w);
                         if let Some(luid) = extract_luid(&name) {
                             best_val = val;
                             best_luid = luid.to_string();
@@ -176,16 +236,16 @@ impl PdhGpuSensor {
                 }
             }
             if !best_luid.is_empty() {
-                self.luid_filter = best_luid;
+                self.set_luid_filter(best_luid);
                 return true;
             }
         }
         // Fallback: adapter with largest Dedicated Usage
-        let items = Self::fetch_array(self.c_adapter_ded, &mut self.buf_ded);
+        let items = Self::fetch_raw_array(self.c_adapter_ded, &mut self.buf_ded);
         let mut best_val = -1i64;
         let mut best_luid = String::new();
         for it in items {
-            let val = unsafe { it.FmtValue.Anonymous.largeValue };
+            let val = it.RawValue.FirstValue;
             if val > best_val {
                 let name = wide_ptr_to_string(it.szName);
                 if let Some(luid) = extract_luid(&name) {
@@ -195,7 +255,7 @@ impl PdhGpuSensor {
             }
         }
         if !best_luid.is_empty() {
-            self.luid_filter = best_luid;
+            self.set_luid_filter(best_luid);
             return true;
         }
         false
@@ -212,92 +272,102 @@ impl PdhGpuSensor {
                 return out;
             }
         }
-        if self.luid_filter.is_empty() {
+        if self.luid_filter_wide.is_empty() {
             return out;
         }
 
-        // 1. Adapter Dedicated Usage
-        let ded_items = Self::fetch_array(self.c_adapter_ded, &mut self.buf_ded);
+        // 1. Adapter Dedicated Usage (zero-alloc UTF-16 match)
+        let ded_items = Self::fetch_raw_array(self.c_adapter_ded, &mut self.buf_ded);
         for it in ded_items {
-            let name = wide_ptr_to_string(it.szName);
-            if name.contains(&self.luid_filter) {
-                let val = unsafe { it.FmtValue.Anonymous.largeValue };
+            let w = unsafe { wide_slice_from_ptr(it.szName) };
+            if wide_contains(w, &self.luid_filter_wide) {
+                let val = it.RawValue.FirstValue;
                 if val > 0 {
-                    out.adapter_ded_mb = ((val as u64) / (1024 * 1024)) as u32;
+                    out.adapter_ded_mb = ((val as u64) >> 20) as u32;
                 }
                 break;
             }
         }
 
-        // 2. Process Local Usage
+        // 2. Process Local Usage (zero-alloc UTF-16 match & PID parse)
         let mut t_loc: u64 = 0;
         let mut o_loc: u64 = 0;
         if compute_top_others {
             self.other_scratch.clear();
         }
-        let loc_items = Self::fetch_array(self.c_local, &mut self.buf_local);
+        let loc_items = Self::fetch_raw_array(self.c_local, &mut self.buf_local);
         for it in loc_items {
-            let val = unsafe { it.FmtValue.Anonymous.largeValue };
+            let val = it.RawValue.FirstValue;
             if val < 512 * 1024 {
                 continue;
             }
-            let name = wide_ptr_to_string(it.szName);
-            if !name.contains(&self.luid_filter) {
+            let w = unsafe { wide_slice_from_ptr(it.szName) };
+            let Some((pid, rest_off)) = wide_extract_pid_and_rest(w) else {
+                continue;
+            };
+            if !wide_matches_luid_at(w, rest_off, &self.luid_filter_wide) {
                 continue;
             }
-            if let Some(pid) = extract_pid(&name) {
-                let uval = val as u64;
-                if Some(pid) == target_pid {
-                    t_loc += uval;
-                } else {
-                    o_loc += uval;
-                    if compute_top_others {
-                        *self.other_scratch.entry(pid).or_insert(0) += uval;
-                    }
+            let uval = val as u64;
+            if Some(pid) == target_pid {
+                t_loc += uval;
+            } else {
+                o_loc += uval;
+                if compute_top_others {
+                    *self.other_scratch.entry(pid).or_insert(0) += uval;
                 }
             }
         }
 
-        // 3. Process Shared Usage
+        // 3. Process Shared Usage (zero-alloc PID parse + O(1) LUID prefix match)
         let mut t_shd: u64 = 0;
         let mut o_shd: u64 = 0;
-        let shd_items = Self::fetch_array(self.c_shared, &mut self.buf_shared);
+        let shd_items = Self::fetch_raw_array(self.c_shared, &mut self.buf_shared);
         for it in shd_items {
-            let val = unsafe { it.FmtValue.Anonymous.largeValue };
+            let val = it.RawValue.FirstValue;
             if val < 512 * 1024 {
                 continue;
             }
-            let name = wide_ptr_to_string(it.szName);
-            if !name.contains(&self.luid_filter) {
+            let w = unsafe { wide_slice_from_ptr(it.szName) };
+            let Some((pid, rest_off)) = wide_extract_pid_and_rest(w) else {
+                continue;
+            };
+            if !wide_matches_luid_at(w, rest_off, &self.luid_filter_wide) {
                 continue;
             }
-            if let Some(pid) = extract_pid(&name) {
-                let uval = val as u64;
-                if Some(pid) == target_pid {
-                    t_shd += uval;
-                } else {
-                    o_shd += uval;
-                }
+            let uval = val as u64;
+            if Some(pid) == target_pid {
+                t_shd += uval;
+            } else {
+                o_shd += uval;
             }
         }
 
-        out.target_local_mb = (t_loc / (1024 * 1024)) as u32;
-        out.target_shared_mb = (t_shd / (1024 * 1024)) as u32;
-        out.other_local_mb = (o_loc / (1024 * 1024)) as u32;
-        out.other_shared_mb = (o_shd / (1024 * 1024)) as u32;
+        out.target_local_mb = (t_loc >> 20) as u32;
+        out.target_shared_mb = (t_shd >> 20) as u32;
+        out.other_local_mb = (o_loc >> 20) as u32;
+        out.other_shared_mb = (o_shd >> 20) as u32;
 
         if compute_top_others && !self.other_scratch.is_empty() {
-            let mut pairs: Vec<(u32, u64)> = self.other_scratch.iter().map(|(&k, &v)| (k, v)).collect();
-            pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            let mut parts = Vec::with_capacity(3);
-            for (pid, bytes) in pairs.into_iter().take(3) {
+            self.pairs_scratch.clear();
+            self.pairs_scratch
+                .extend(self.other_scratch.iter().map(|(&k, &v)| (k, v)));
+            self.pairs_scratch.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+
+            self.top_str_scratch.clear();
+            let take_n = self.pairs_scratch.len().min(3);
+            for i in 0..take_n {
+                let (pid, bytes) = self.pairs_scratch[i];
+                if i > 0 {
+                    self.top_str_scratch.push(';');
+                }
                 let pname = self
                     .proc_name_cache
                     .entry(pid)
                     .or_insert_with(|| get_process_name_by_pid(pid).unwrap_or_else(|| format!("pid{pid}")));
-                parts.push(format!("{}:{}", pname, bytes / (1024 * 1024)));
+                let _ = write!(self.top_str_scratch, "{}:{}", pname, bytes >> 20);
             }
-            out.top_others = Some(parts.join(";"));
+            out.top_others = Some(self.top_str_scratch.clone());
         }
 
         out

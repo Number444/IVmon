@@ -1,7 +1,7 @@
 use crate::sensors::fps::FpsSessionSummary;
 use crate::sensors::nvml::decode_throttle_reasons;
 use crate::storage::codec::{
-    EventRecord, Sample, VmonData, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
+    Sample, VmonData, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
 };
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -112,11 +112,11 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn compute_stats(mut vals: Vec<f64>) -> Option<MetricStats> {
+fn compute_stats_in_place(vals: &mut Vec<f64>) -> Option<MetricStats> {
     if vals.is_empty() {
         return None;
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = vals.len();
     let sum: f64 = vals.iter().sum();
     let p = |q: f64| -> f64 {
@@ -126,7 +126,7 @@ fn compute_stats(mut vals: Vec<f64>) -> Option<MetricStats> {
     let med = if n % 2 == 1 {
         vals[n / 2]
     } else {
-        (vals[n / 2 - 1] + vals[n / 2]) / 2.0
+        (vals[n / 2 - 1] + vals[n / 2]) * 0.5
     };
     Some(MetricStats {
         min: round1(vals[0]),
@@ -180,10 +180,13 @@ pub fn build_summary(
 
     let m = data.channel_mask;
     let mut metrics = BTreeMap::new();
+    let mut vals_scratch: Vec<f64> = Vec::with_capacity(n);
 
     macro_rules! add_stat {
         ($name:expr, $closure:expr) => {
-            if let Some(st) = compute_stats(win.iter().map($closure).collect()) {
+            vals_scratch.clear();
+            vals_scratch.extend(win.iter().map($closure));
+            if let Some(st) = compute_stats_in_place(&mut vals_scratch) {
                 metrics.insert($name.to_string(), st);
             }
         };
@@ -222,28 +225,31 @@ pub fn build_summary(
         add_stat!("target_cpu_pct", |s| s.target_cpu_dpct as f64 / 10.0);
     }
     if m & CH_FPS != 0 {
-        let active_fps: Vec<f64> = win
-            .iter()
-            .filter(|s| s.fps_dfps > 0)
-            .map(|s| s.fps_dfps as f64 / 10.0)
-            .collect();
-        if let Some(st) = compute_stats(active_fps) {
+        vals_scratch.clear();
+        vals_scratch.extend(
+            win.iter()
+                .filter(|s| s.fps_dfps > 0)
+                .map(|s| s.fps_dfps as f64 / 10.0),
+        );
+        if let Some(st) = compute_stats_in_place(&mut vals_scratch) {
             metrics.insert("fps".to_string(), st);
         }
-        let active_ft_avg: Vec<f64> = win
-            .iter()
-            .filter(|s| s.frame_ms_avg_d > 0)
-            .map(|s| s.frame_ms_avg_d as f64 / 10.0)
-            .collect();
-        if let Some(st) = compute_stats(active_ft_avg) {
+        vals_scratch.clear();
+        vals_scratch.extend(
+            win.iter()
+                .filter(|s| s.frame_ms_avg_d > 0)
+                .map(|s| s.frame_ms_avg_d as f64 / 10.0),
+        );
+        if let Some(st) = compute_stats_in_place(&mut vals_scratch) {
             metrics.insert("frame_ms_avg".to_string(), st);
         }
-        let active_ft_max: Vec<f64> = win
-            .iter()
-            .filter(|s| s.frame_ms_max_d > 0)
-            .map(|s| s.frame_ms_max_d as f64 / 10.0)
-            .collect();
-        if let Some(st) = compute_stats(active_ft_max) {
+        vals_scratch.clear();
+        vals_scratch.extend(
+            win.iter()
+                .filter(|s| s.frame_ms_max_d > 0)
+                .map(|s| s.frame_ms_max_d as f64 / 10.0),
+        );
+        if let Some(st) = compute_stats_in_place(&mut vals_scratch) {
             metrics.insert("frame_ms_max".to_string(), st);
         }
     }
@@ -416,43 +422,45 @@ fn check_deviation(anchor: &Sample, cur: &Sample, mask: u32, tol: &Tolerances) -
     r
 }
 
-fn fmt_range(mut vals: Vec<f64>, digits: usize) -> String {
-    if vals.is_empty() {
-        return String::new();
+fn write_fmt_range<W: Write, F: Fn(&Sample) -> f64>(
+    w: &mut W,
+    samples: &[&Sample],
+    scratch: &mut Vec<f64>,
+    getter: F,
+    digits: usize,
+) -> std::io::Result<()> {
+    scratch.clear();
+    scratch.extend(samples.iter().map(|s| getter(s)));
+    if scratch.is_empty() {
+        return Ok(());
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mn = vals[0];
-    let mx = vals[vals.len() - 1];
-    let md = if vals.len() % 2 == 1 {
-        vals[vals.len() / 2]
+    scratch.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = scratch.len();
+    let mn = scratch[0];
+    let mx = scratch[n - 1];
+    let md = if n % 2 == 1 {
+        scratch[n / 2]
     } else {
-        (vals[vals.len() / 2 - 1] + vals[vals.len() / 2]) / 2.0
+        (scratch[n / 2 - 1] + scratch[n / 2]) * 0.5
     };
-    let f = |v: f64| -> String {
-        if digits == 0 {
-            format!("{:.0}", v)
+    if digits == 0 {
+        let rmn = mn.round() as i64;
+        let rmx = mx.round() as i64;
+        let rmd = md.round() as i64;
+        if rmn == rmx {
+            write!(w, "{rmd}")
         } else {
-            format!("{:.1}", v)
+            write!(w, "{rmd} ({rmn}~{rmx})")
         }
-    };
-    if f(mn) == f(mx) {
-        f(md)
     } else {
-        format!("{} ({}~{})", f(md), f(mn), f(mx))
-    }
-}
-
-fn latest_top_others(events: &[EventRecord], t_ms: u64) -> String {
-    let mut last = "";
-    for ev in events {
-        if ev.t_ms > t_ms {
-            break;
-        }
-        if ev.kind == "top_others" {
-            last = ev.data.as_str();
+        let rmn = (mn * 10.0).round() as i64;
+        let rmx = (mx * 10.0).round() as i64;
+        if rmn == rmx {
+            write!(w, "{md:.1}")
+        } else {
+            write!(w, "{md:.1} ({mn:.1}~{mx:.1})")
         }
     }
-    last.to_string()
 }
 
 pub fn write_compact_csv(
@@ -499,6 +507,9 @@ pub fn write_compact_csv(
     let mut compact_segments = 0usize;
     let mut steady_segments = 0usize;
     let mut steady_samples = 0usize;
+    let mut ev_cursor = 0usize;
+    let mut cur_top_others = "";
+    let mut scratch: Vec<f64> = Vec::with_capacity(256);
 
     let mut emit = |s: &[&Sample], reason: &str| -> Result<(), String> {
         if s.is_empty() {
@@ -520,65 +531,60 @@ pub fn write_compact_csv(
         };
         compact_segments += 1;
 
+        while ev_cursor < data.events.len() && data.events[ev_cursor].t_ms <= last.t_ms {
+            if data.events[ev_cursor].kind == "top_others" {
+                cur_top_others = data.events[ev_cursor].data.as_str();
+            }
+            ev_cursor += 1;
+        }
+
         let vdrift = (last.target_local_mb as i64) - (first.target_local_mb as i64);
-        let top = latest_top_others(&data.events, last.t_ms).replace('"', "'");
+        let top = cur_top_others.replace('"', "'");
         let rclean = reason.replace('"', "'");
 
-        if has_fps {
-            writeln!(
+        let mut write_row = || -> std::io::Result<()> {
+            write!(
                 w,
-                "{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",\"{}\"",
+                "{},{:.1},{:.1},{:.1},{},",
                 kind,
                 first.t_ms as f64 / 1000.0,
                 last.t_ms as f64 / 1000.0,
                 dur,
-                n,
-                fmt_range(s.iter().map(|x| x.card_used_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.adapter_ded_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_local_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_shared_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.other_local_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.gpu_util_pct as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.temp_c as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.power_dw as f64 / 10.0).collect(), 1),
-                fmt_range(s.iter().map(|x| x.gpu_clock_mhz as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_ram_ws_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.sys_ram_avail_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_cpu_dpct as f64 / 10.0).collect(), 1),
-                vdrift,
-                fmt_range(s.iter().map(|x| x.fps_dfps as f64 / 10.0).collect(), 1),
-                fmt_range(s.iter().map(|x| x.frame_ms_max_d as f64 / 10.0).collect(), 1),
-                top,
-                rclean
-            )
-            .map_err(|e| e.to_string())
-        } else {
-            writeln!(
-                w,
-                "{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\",\"{}\"",
-                kind,
-                first.t_ms as f64 / 1000.0,
-                last.t_ms as f64 / 1000.0,
-                dur,
-                n,
-                fmt_range(s.iter().map(|x| x.card_used_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.adapter_ded_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_local_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_shared_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.other_local_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.gpu_util_pct as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.temp_c as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.power_dw as f64 / 10.0).collect(), 1),
-                fmt_range(s.iter().map(|x| x.gpu_clock_mhz as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_ram_ws_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.sys_ram_avail_mb as f64).collect(), 0),
-                fmt_range(s.iter().map(|x| x.target_cpu_dpct as f64 / 10.0).collect(), 1),
-                vdrift,
-                top,
-                rclean
-            )
-            .map_err(|e| e.to_string())
-        }
+                n
+            )?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.card_used_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.adapter_ded_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.target_local_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.target_shared_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.other_local_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.gpu_util_pct as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.temp_c as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.power_dw as f64 / 10.0, 1)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.gpu_clock_mhz as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.target_ram_ws_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.sys_ram_avail_mb as f64, 0)?;
+            w.write_all(b",")?;
+            write_fmt_range(&mut w, s, &mut scratch, |x| x.target_cpu_dpct as f64 / 10.0, 1)?;
+            write!(w, ",{}", vdrift)?;
+            if has_fps {
+                w.write_all(b",")?;
+                write_fmt_range(&mut w, s, &mut scratch, |x| x.fps_dfps as f64 / 10.0, 1)?;
+                w.write_all(b",")?;
+                write_fmt_range(&mut w, s, &mut scratch, |x| x.frame_ms_max_d as f64 / 10.0, 1)?;
+            }
+            writeln!(w, ",\"{}\",\"{}\"", top, rclean)
+        };
+        write_row().map_err(|e| e.to_string())
     };
 
     for cur in samples {

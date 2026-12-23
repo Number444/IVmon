@@ -2,7 +2,8 @@ use std::mem::{size_of, zeroed};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE};
 use windows_sys::Win32::System::ProcessStatus::{
-    EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    EmptyWorkingSet, EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
@@ -38,6 +39,14 @@ pub fn get_sys_ram_avail_mb() -> u32 {
         } else {
             0
         }
+    }
+}
+
+/// Ask Windows to trim cold initialization pages (e.g. nvml.dll / pdh.dll init code)
+/// from our physical working set right after startup.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
     }
 }
 
@@ -82,11 +91,16 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
 }
 
 /// Find first PID matching process name (case-insensitive, with or without `.exe`).
+/// Zero heap allocations during the PID scan loop.
 pub fn find_pid_by_name(target: &str) -> Option<u32> {
     let want = target.trim().to_ascii_lowercase();
     let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
+    let want_bytes = want_stem.as_bytes();
+    if want_bytes.is_empty() {
+        return None;
+    }
 
-    let mut pids = vec![0u32; 4096];
+    let mut pids = [0u32; 2048];
     let mut bytes_returned = 0u32;
     let ok = unsafe {
         EnumProcesses(
@@ -98,13 +112,48 @@ pub fn find_pid_by_name(target: &str) -> Option<u32> {
     if ok == 0 {
         return None;
     }
-    let count = (bytes_returned as usize) / size_of::<u32>();
+    let count = ((bytes_returned as usize) / size_of::<u32>()).min(pids.len());
+    let mut name_buf = [0u16; 260];
     for &pid in &pids[..count] {
         if pid == 0 {
             continue;
         }
-        if let Some(name) = get_process_name_by_pid(pid) {
-            if name.to_ascii_lowercase() == want_stem {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                continue;
+            }
+            let mut size = name_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, name_buf.as_mut_ptr(), &mut size);
+            CloseHandle(h);
+            if ok == 0 || size == 0 {
+                continue;
+            }
+            let slice = &name_buf[..size as usize];
+            // Find basename after last '\'
+            let start = slice
+                .iter()
+                .rposition(|&c| c == b'\\' as u16)
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let mut base = &slice[start..];
+            // Strip `.exe` / `.EXE` suffix if present
+            if base.len() >= 4 {
+                let tail = &base[base.len() - 4..];
+                if tail[0] == b'.' as u16
+                    && (tail[1] as u8).to_ascii_lowercase() == b'e'
+                    && (tail[2] as u8).to_ascii_lowercase() == b'x'
+                    && (tail[3] as u8).to_ascii_lowercase() == b'e'
+                {
+                    base = &base[..base.len() - 4];
+                }
+            }
+            if base.len() == want_bytes.len()
+                && base
+                    .iter()
+                    .zip(want_bytes.iter())
+                    .all(|(&w, &b)| w < 128 && (w as u8).to_ascii_lowercase() == b)
+            {
                 return Some(pid);
             }
         }
