@@ -138,6 +138,21 @@ impl FpsAggregator {
         self.tick_max_dt_ms = 0.0;
     }
 
+    /// Full reset of session histogram & counters (used when discarding a short-lived probe).
+    pub fn reset_all(&mut self) {
+        self.reset_continuity();
+        self.hist.fill(0);
+        self.total_deltas = 0;
+        self.total_frames = 0;
+        self.sum_dt_ms = 0.0;
+        self.max_dt_ms = 0.0;
+        self.hitches_50ms = 0;
+        self.hitches_100ms = 0;
+        self.auto_active_pid = 0;
+        self.auto_pid_len = 0;
+        self.auto_last_eval_qpc = 0;
+    }
+
     /// Feed a single Present event `(qpc_ts, pid)` when `target_pid` is `Some(pid)` (exact filter)
     /// or `None` (system-wide mode: auto-tracks the dominant presenting PID).
     pub fn push_event(&mut self, qpc_ts: u64, pid: u32, target_pid: Option<u32>) {
@@ -230,9 +245,9 @@ impl FpsAggregator {
     pub fn finish_tick(&mut self, now_qpc: u64) -> FpsSnapshot {
         // Anchor the 1s sliding window to the latest received frame timestamp so
         // Windows ETW's 1s FlushTimer batching does not prematurely evict active frames.
-        // Drop to 0 FPS if no frames have arrived for > 2.5 seconds.
+        // Drop to 0 FPS if no frames have arrived for > 4.0 seconds.
         if let Some(&(latest_ts, _)) = self.window.back() {
-            let idle_cutoff = self.qpc_freq.saturating_mul(5) / 2; // 2.5s
+            let idle_cutoff = self.qpc_freq.saturating_mul(4); // 4.0s
             if now_qpc.saturating_sub(latest_ts) > idle_cutoff {
                 self.window.clear();
                 self.window_dt_sum_ms = 0.0;
@@ -371,5 +386,24 @@ mod tests {
         assert_eq!(snap.present_count, 0);
         assert_eq!(snap.fps_dfps, 0);
         assert!(agg.build_session_summary(0).is_none());
+    }
+
+    #[test]
+    fn idle_cutoff_holds_at_3s_and_zeroes_after_4s() {
+        let freq = 10_000_000u64;
+        let mut agg = FpsAggregator::new(freq);
+        let step = freq / 60;
+        let mut qpc = freq;
+        for _ in 0..60 {
+            agg.push_event(qpc, 77, Some(77));
+            qpc += step;
+        }
+        let last_ts = qpc - step;
+        // 3.0s gap (within 4.0s cutoff) should still hold valid FPS
+        let hold = agg.finish_tick(last_ts + freq * 3);
+        assert!(hold.fps_dfps > 500, "expected held fps at 3.0s, got {}", hold.fps_dfps);
+        // 4.5s gap (past 4.0s cutoff) should cleanly zero out
+        let zero = agg.finish_tick(last_ts + (freq * 9) / 2);
+        assert_eq!(zero.fps_dfps, 0);
     }
 }

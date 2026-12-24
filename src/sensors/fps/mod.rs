@@ -4,7 +4,7 @@ mod etw;
 pub use aggregator::{FpsSessionSummary, FpsSnapshot};
 
 use aggregator::FpsAggregator;
-use etw::{probe_etw_access, query_qpc_freq, query_qpc_now, EtwSession};
+use etw::{probe_etw_access, query_qpc_freq, query_qpc_now, EtwSession, ETW_PID_PAUSED};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 
@@ -38,31 +38,57 @@ pub struct FpsSensor {
     session: EtwSession,
     aggregator: FpsAggregator,
     target_pid: Option<u32>,
+    paused: bool,
     error_reported: bool,
 }
 
 impl FpsSensor {
-    pub fn try_start(initial_pid: Option<u32>) -> Result<Self, String> {
+    /// Start ETW FPS sensor. Pass `start_paused = true` when waiting for a `--proc` target
+    /// so unrelated desktop Presents do not overflow the ring buffer before target launch.
+    pub fn try_start(initial_pid: Option<u32>, start_paused: bool) -> Result<Self, String> {
         let qpc_freq = query_qpc_freq();
-        let session = EtwSession::start(initial_pid)?;
+        let initial_filter = if start_paused && initial_pid.is_none() {
+            ETW_PID_PAUSED
+        } else {
+            initial_pid.unwrap_or(0)
+        };
+        let session = EtwSession::start(initial_filter)?;
         Ok(Self {
             session,
             aggregator: FpsAggregator::new(qpc_freq),
             target_pid: initial_pid,
+            paused: start_paused && initial_pid.is_none(),
             error_reported: false,
         })
     }
 
     /// Update the active target PID (`None` = system-wide auto-dominant renderer tracking).
     pub fn set_target_pid(&mut self, pid: Option<u32>) {
-        if self.target_pid != pid {
+        let was_paused = self.paused;
+        if self.target_pid != pid || was_paused {
             self.target_pid = pid;
+            self.paused = false;
             self.session
                 .ctx
                 .target_pid
                 .store(pid.unwrap_or(0), Ordering::Relaxed);
+            if was_paused {
+                self.session.ctx.ring.clear_and_reset_dropped();
+            }
             self.aggregator.reset_continuity();
         }
+    }
+
+    /// Pause ETW capture and reset all accumulated session stats (used when ignoring a short probe).
+    pub fn pause_and_reset_session(&mut self) {
+        self.paused = true;
+        self.target_pid = None;
+        self.session
+            .ctx
+            .target_pid
+            .store(ETW_PID_PAUSED, Ordering::Relaxed);
+        self.session.ctx.ring.clear_and_reset_dropped();
+        self.aggregator.reset_all();
     }
 
     /// Returns `Some(err)` once if the background ETW consumer thread failed at runtime.

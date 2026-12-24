@@ -265,6 +265,29 @@ impl PdhGpuSensor {
         self.proc_name_cache.clear();
     }
 
+    /// Snapshot current local VRAM (in MB) across all PIDs on all adapters (used for multi-process selection).
+    pub fn snapshot_pid_local_vram_mb(&mut self) -> HashMap<u32, u32> {
+        let mut map: HashMap<u32, u64> = HashMap::new();
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return HashMap::new();
+            }
+        }
+        let loc_items = Self::fetch_raw_array(self.c_local, &mut self.buf_local);
+        for it in loc_items {
+            let val = it.RawValue.FirstValue;
+            if val < 1024 * 1024 {
+                continue;
+            }
+            let w = unsafe { wide_slice_from_ptr(it.szName) };
+            let Some((pid, _)) = wide_extract_pid_and_rest(w) else {
+                continue;
+            };
+            *map.entry(pid).or_insert(0) += val as u64;
+        }
+        map.into_iter().map(|(k, v)| (k, (v >> 20) as u32)).collect()
+    }
+
     pub fn poll(&mut self, target_pid: Option<u32>, compute_top_others: bool) -> PdhSample {
         let mut out = PdhSample::default();
         unsafe {

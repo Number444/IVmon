@@ -9,6 +9,10 @@ use std::path::PathBuf;
     about = "IVmon — Ultra-lightweight, high-frequency Windows hardware & process telemetry black-box for AI Agents"
 )]
 pub struct Cli {
+    /// Disable background CNB/GitHub release update check
+    #[arg(long, global = true)]
+    pub no_update_check: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -59,11 +63,15 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = 3000)]
     pub exit_grace_ms: u64,
 
-    /// Ignore short probe spawns (<3 samples and <100MB local VRAM) and keep waiting
+    /// Ignore short probe spawns (<5s and <100MB local VRAM) and keep waiting (default: enabled in --proc mode)
     #[arg(long)]
     pub ignore_probe: bool,
 
-    /// Hard maximum recording duration in seconds
+    /// Disable automatic short-probe ignoring in --proc mode
+    #[arg(long)]
+    pub no_ignore_probe: bool,
+
+    /// Hard maximum recording duration in seconds (0 = unlimited, stop via target exit / Ctrl+C / --stop-file)
     #[arg(long, default_value_t = 21600)]
     pub duration: u64,
 

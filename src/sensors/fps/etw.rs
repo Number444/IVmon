@@ -29,6 +29,9 @@ const D3D9_EVENT_PRESENT_START: u16 = 1;
 
 const INVALID_PROCESSTRACE_HANDLE_VAL: u64 = u64::MAX;
 
+/// Sentinel PID meaning "waiting for --proc target; drop all ETW events before touching ring".
+pub const ETW_PID_PAUSED: u32 = u32::MAX;
+
 /// Power-of-2 lock-free SPSC ring buffer (~12 KB fixed memory, 0 heap allocs on hot path).
 const RING_CAP: usize = 1024;
 const RING_MASK: usize = RING_CAP - 1;
@@ -87,6 +90,13 @@ impl SpscFrameRing {
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// Discard any buffered entries and reset dropped counter (called on initial bind / probe reset).
+    pub fn clear_and_reset_dropped(&self) {
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+        self.dropped.store(0, Ordering::Relaxed);
+    }
 }
 
 pub struct EtwSharedContext {
@@ -98,9 +108,9 @@ pub struct EtwSharedContext {
 }
 
 impl EtwSharedContext {
-    pub fn new(initial_pid: Option<u32>) -> Arc<Self> {
+    pub fn new(initial_pid: u32) -> Arc<Self> {
         Arc::new(Self {
-            target_pid: AtomicU32::new(initial_pid.unwrap_or(0)),
+            target_pid: AtomicU32::new(initial_pid),
             stopping: AtomicBool::new(false),
             runtime_failed: AtomicBool::new(false),
             runtime_error: Mutex::new(None),
@@ -131,7 +141,7 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
     // Fast PID filter first (~2 ns for non-target processes)
     let pid = rec.EventHeader.ProcessId;
     let tpid = ctx.target_pid.load(Ordering::Relaxed);
-    if tpid != 0 && pid != tpid {
+    if tpid == ETW_PID_PAUSED || (tpid != 0 && pid != tpid) {
         return;
     }
 
@@ -305,7 +315,7 @@ pub struct EtwSession {
 }
 
 impl EtwSession {
-    pub fn start(initial_pid: Option<u32>) -> Result<Self, String> {
+    pub fn start(initial_pid: u32) -> Result<Self, String> {
         let name = format!("IVmon-FPS-ETW-{}", std::process::id());
         let wide = to_wide_null(&name);
         let mut props_buf = build_trace_properties(wide.len());
@@ -443,5 +453,24 @@ impl Drop for EtwSession {
         if let Some(th) = self.thread.take() {
             let _ = th.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_clear_and_reset_dropped_works() {
+        let ring = SpscFrameRing::new();
+        for i in 0..(RING_CAP + 50) {
+            ring.push(i as u64, 42);
+        }
+        assert_eq!(ring.dropped_count(), 50);
+        ring.clear_and_reset_dropped();
+        assert_eq!(ring.dropped_count(), 0);
+        let mut drained = 0usize;
+        ring.drain(|_, _| drained += 1);
+        assert_eq!(drained, 0);
     }
 }

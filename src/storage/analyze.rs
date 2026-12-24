@@ -3,6 +3,7 @@ use crate::sensors::nvml::decode_throttle_reasons;
 use crate::storage::codec::{
     Sample, VmonData, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
 };
+use crate::update::UpdateNotice;
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -106,6 +107,8 @@ pub struct SummaryReport {
     pub session_drift: BTreeMap<String, f64>,
     pub event_counts: BTreeMap<String, usize>,
     pub compact: Option<CompactStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<UpdateNotice>,
 }
 
 fn round1(v: f64) -> f64 {
@@ -388,6 +391,7 @@ pub fn build_summary(
         session_drift,
         event_counts,
         compact: compact_stats,
+        update_available: None,
     }
 }
 
@@ -433,6 +437,51 @@ fn write_fmt_range<W: Write, F: Fn(&Sample) -> f64>(
     scratch.extend(samples.iter().map(|s| getter(s)));
     if scratch.is_empty() {
         return Ok(());
+    }
+    scratch.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = scratch.len();
+    let mn = scratch[0];
+    let mx = scratch[n - 1];
+    let md = if n % 2 == 1 {
+        scratch[n / 2]
+    } else {
+        (scratch[n / 2 - 1] + scratch[n / 2]) * 0.5
+    };
+    if digits == 0 {
+        let rmn = mn.round() as i64;
+        let rmx = mx.round() as i64;
+        let rmd = md.round() as i64;
+        if rmn == rmx {
+            write!(w, "{rmd}")
+        } else {
+            write!(w, "{rmd} ({rmn}~{rmx})")
+        }
+    } else {
+        let rmn = (mn * 10.0).round() as i64;
+        let rmx = (mx * 10.0).round() as i64;
+        if rmn == rmx {
+            write!(w, "{md:.1}")
+        } else {
+            write!(w, "{md:.1} ({mn:.1}~{mx:.1})")
+        }
+    }
+}
+
+fn write_fmt_range_nonzero<W: Write, F: Fn(&Sample) -> f64>(
+    w: &mut W,
+    samples: &[&Sample],
+    scratch: &mut Vec<f64>,
+    getter: F,
+    digits: usize,
+) -> std::io::Result<()> {
+    scratch.clear();
+    scratch.extend(samples.iter().map(|s| getter(s)).filter(|&v| v > 0.0));
+    if scratch.is_empty() {
+        return if digits == 0 {
+            w.write_all(b"0")
+        } else {
+            w.write_all(b"0.0")
+        };
     }
     scratch.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = scratch.len();
@@ -580,7 +629,7 @@ pub fn write_compact_csv(
                 w.write_all(b",")?;
                 write_fmt_range(&mut w, s, &mut scratch, |x| x.fps_dfps as f64 / 10.0, 1)?;
                 w.write_all(b",")?;
-                write_fmt_range(&mut w, s, &mut scratch, |x| x.frame_ms_max_d as f64 / 10.0, 1)?;
+                write_fmt_range_nonzero(&mut w, s, &mut scratch, |x| x.frame_ms_max_d as f64 / 10.0, 1)?;
             }
             writeln!(w, ",\"{}\",\"{}\"", top, rclean)
         };
@@ -712,4 +761,25 @@ pub fn write_slice_csv<W: Write>(
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(win.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_range_nonzero_skips_empty_etw_ticks() {
+        let mut samples_owned = Vec::new();
+        for i in 0..10 {
+            samples_owned.push(Sample {
+                frame_ms_max_d: if i == 9 { 425 } else { 0 },
+                ..Default::default()
+            });
+        }
+        let refs: Vec<&Sample> = samples_owned.iter().collect();
+        let mut buf = Vec::new();
+        let mut scratch = Vec::new();
+        write_fmt_range_nonzero(&mut buf, &refs, &mut scratch, |s| s.frame_ms_max_d as f64 / 10.0, 1).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "42.5");
+    }
 }

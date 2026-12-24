@@ -90,14 +90,58 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
     }
 }
 
-/// Find first PID matching process name (case-insensitive, with or without `.exe`).
-/// Zero heap allocations during the PID scan loop.
-pub fn find_pid_by_name(target: &str) -> Option<u32> {
+/// Helper to check whether an already-opened process handle is still alive (not a zombie/exiting PID).
+#[inline]
+unsafe fn handle_is_alive(h: HANDLE) -> bool {
+    let mut code = 0u32;
+    GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32
+}
+
+/// Return `(working_set_mb, creation_time_100ns)` for an active PID.
+pub fn get_process_ws_and_creation(pid: u32) -> Option<(u32, u64)> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        if !handle_is_alive(h) {
+            CloseHandle(h);
+            return None;
+        }
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ws_mb = if GetProcessMemoryInfo(
+            h,
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            pmc.cb,
+        ) != 0
+        {
+            (pmc.WorkingSetSize / (1024 * 1024)) as u32
+        } else {
+            0
+        };
+        let mut creation: FILETIME = zeroed();
+        let mut exit: FILETIME = zeroed();
+        let mut kernel: FILETIME = zeroed();
+        let mut user: FILETIME = zeroed();
+        let ctime = if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            filetime_to_u64(creation)
+        } else {
+            0
+        };
+        CloseHandle(h);
+        Some((ws_mb, ctime))
+    }
+}
+
+/// Find all alive (`STILL_ACTIVE`) PIDs matching process name (case-insensitive, with or without `.exe`).
+pub fn find_all_pids_by_name(target: &str) -> Vec<u32> {
+    let mut matched = Vec::new();
     let want = target.trim().to_ascii_lowercase();
     let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
     let want_bytes = want_stem.as_bytes();
     if want_bytes.is_empty() {
-        return None;
+        return matched;
     }
 
     let mut pids = [0u32; 2048];
@@ -110,7 +154,7 @@ pub fn find_pid_by_name(target: &str) -> Option<u32> {
         )
     };
     if ok == 0 {
-        return None;
+        return matched;
     }
     let count = ((bytes_returned as usize) / size_of::<u32>()).min(pids.len());
     let mut name_buf = [0u16; 260];
@@ -121,6 +165,10 @@ pub fn find_pid_by_name(target: &str) -> Option<u32> {
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
+                continue;
+            }
+            if !handle_is_alive(h) {
+                CloseHandle(h);
                 continue;
             }
             let mut size = name_buf.len() as u32;
@@ -154,11 +202,57 @@ pub fn find_pid_by_name(target: &str) -> Option<u32> {
                     .zip(want_bytes.iter())
                     .all(|(&w, &b)| w < 128 && (w as u8).to_ascii_lowercase() == b)
             {
-                return Some(pid);
+                matched.push(pid);
             }
         }
     }
-    None
+    matched
+}
+
+/// Candidate info used for deterministic best-PID selection among same-name processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidCandidate {
+    pub pid: u32,
+    pub local_vram_mb: u32,
+    pub ram_ws_mb: u32,
+    pub creation_100ns: u64,
+}
+
+/// Pick the best PID among same-name candidates:
+/// 1) highest local VRAM MB, 2) highest RAM Working Set MB, 3) newest creation time.
+pub fn select_best_candidate(candidates: &[PidCandidate]) -> Option<PidCandidate> {
+    candidates
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.local_vram_mb
+                .cmp(&b.local_vram_mb)
+                .then_with(|| a.ram_ws_mb.cmp(&b.ram_ws_mb))
+                .then_with(|| a.creation_100ns.cmp(&b.creation_100ns))
+        })
+}
+
+/// Find best alive PID matching process name (uses VRAM lookup when provided).
+pub fn find_best_pid_by_name<F>(target: &str, mut vram_lookup: F) -> Option<PidCandidate>
+where
+    F: FnMut(u32) -> u32,
+{
+    let pids = find_all_pids_by_name(target);
+    if pids.is_empty() {
+        return None;
+    }
+    let mut cands = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let (ram_ws_mb, creation_100ns) = get_process_ws_and_creation(pid).unwrap_or((0, 0));
+        let local_vram_mb = vram_lookup(pid);
+        cands.push(PidCandidate {
+            pid,
+            local_vram_mb,
+            ram_ws_mb,
+            creation_100ns,
+        });
+    }
+    select_best_candidate(&cands)
 }
 
 fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -179,6 +273,13 @@ impl TargetProcessHandle {
         if handle.is_null() {
             return None;
         }
+        // Reject zombie / already-exiting processes whose exit code is no longer STILL_ACTIVE
+        if !unsafe { handle_is_alive(handle) } {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
         Some(Self {
             pid,
             handle,
@@ -189,8 +290,7 @@ impl TargetProcessHandle {
     }
 
     pub fn is_alive(&self) -> bool {
-        let mut code = 0u32;
-        unsafe { GetExitCodeProcess(self.handle, &mut code) != 0 && code == STILL_ACTIVE as u32 }
+        unsafe { handle_is_alive(self.handle) }
     }
 
     pub fn poll(&mut self, include_ram: bool, include_cpu: bool, include_handles: bool) -> ProcSample {
@@ -257,5 +357,58 @@ impl Drop for TargetProcessHandle {
                 CloseHandle(self.handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_best_candidate_prefers_vram_then_ram_then_newest() {
+        let stub = PidCandidate {
+            pid: 18584,
+            local_vram_mb: 0,
+            ram_ws_mb: 34,
+            creation_100ns: 100,
+        };
+        let game = PidCandidate {
+            pid: 22056,
+            local_vram_mb: 5100,
+            ram_ws_mb: 11800,
+            creation_100ns: 105,
+        };
+        let best = select_best_candidate(&[stub, game]).unwrap();
+        assert_eq!(best.pid, 22056);
+
+        // When both have 0 VRAM, pick highest RAM WS
+        let wrapper = PidCandidate {
+            pid: 1001,
+            local_vram_mb: 0,
+            ram_ws_mb: 18,
+            creation_100ns: 100,
+        };
+        let main_app = PidCandidate {
+            pid: 1002,
+            local_vram_mb: 0,
+            ram_ws_mb: 420,
+            creation_100ns: 101,
+        };
+        assert_eq!(select_best_candidate(&[wrapper, main_app]).unwrap().pid, 1002);
+
+        // Tie on VRAM and RAM -> newest creation time wins
+        let older = PidCandidate {
+            pid: 2001,
+            local_vram_mb: 0,
+            ram_ws_mb: 50,
+            creation_100ns: 500,
+        };
+        let newer = PidCandidate {
+            pid: 2002,
+            local_vram_mb: 0,
+            ram_ws_mb: 50,
+            creation_100ns: 600,
+        };
+        assert_eq!(select_best_candidate(&[older, newer]).unwrap().pid, 2002);
     }
 }
