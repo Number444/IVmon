@@ -1,9 +1,13 @@
 use std::mem::{size_of, zeroed};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::ProcessStatus::{
-    EmptyWorkingSet, EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
@@ -70,6 +74,41 @@ pub fn get_self_memory_mb() -> (f64, f64) {
     }
 }
 
+#[inline]
+fn strip_exe_suffix_u16(s: &[u16]) -> &[u16] {
+    if s.len() >= 4 {
+        let t = &s[s.len() - 4..];
+        if t[0] == b'.' as u16
+            && (t[1] == b'e' as u16 || t[1] == b'E' as u16)
+            && (t[2] == b'x' as u16 || t[2] == b'X' as u16)
+            && (t[3] == b'e' as u16 || t[3] == b'E' as u16)
+        {
+            return &s[..s.len() - 4];
+        }
+    }
+    s
+}
+
+#[inline]
+fn u16_eq_ascii_ci(w: &[u16], ascii_lower: &[u8]) -> bool {
+    w.len() == ascii_lower.len()
+        && w.iter()
+            .zip(ascii_lower.iter())
+            .all(|(&c, &b)| c < 128 && (c as u8).to_ascii_lowercase() == b)
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -83,10 +122,14 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
         if ok == 0 || size == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..size as usize]);
-        let file = full.rsplit('\\').next().unwrap_or(&full);
-        let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
-        Some(stem.to_string())
+        let slice = &buf[..size as usize];
+        let start = slice
+            .iter()
+            .rposition(|&c| c == b'\\' as u16)
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let stem = strip_exe_suffix_u16(&slice[start..]);
+        Some(String::from_utf16_lossy(stem))
     }
 }
 
@@ -144,65 +187,43 @@ pub fn find_all_pids_by_name(target: &str) -> Vec<u32> {
         return matched;
     }
 
-    let mut pids = [0u32; 2048];
-    let mut bytes_returned = 0u32;
-    let ok = unsafe {
-        EnumProcesses(
-            pids.as_mut_ptr(),
-            (pids.len() * size_of::<u32>()) as u32,
-            &mut bytes_returned,
-        )
-    };
-    if ok == 0 {
-        return matched;
-    }
-    let count = ((bytes_returned as usize) / size_of::<u32>()).min(pids.len());
-    let mut name_buf = [0u16; 260];
-    for &pid in &pids[..count] {
-        if pid == 0 {
-            continue;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return matched;
         }
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() {
-                continue;
-            }
-            if !handle_is_alive(h) {
-                CloseHandle(h);
-                continue;
-            }
-            let mut size = name_buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, 0, name_buf.as_mut_ptr(), &mut size);
-            CloseHandle(h);
-            if ok == 0 || size == 0 {
-                continue;
-            }
-            let slice = &name_buf[..size as usize];
-            // Find basename after last '\'
-            let start = slice
-                .iter()
-                .rposition(|&c| c == b'\\' as u16)
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            let mut base = &slice[start..];
-            // Strip `.exe` / `.EXE` suffix if present
-            if base.len() >= 4 {
-                let tail = &base[base.len() - 4..];
-                if tail[0] == b'.' as u16
-                    && (tail[1] as u8).to_ascii_lowercase() == b'e'
-                    && (tail[2] as u8).to_ascii_lowercase() == b'x'
-                    && (tail[3] as u8).to_ascii_lowercase() == b'e'
-                {
-                    base = &base[..base.len() - 4];
+        let _guard = HandleGuard(snap);
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) == 0 {
+            return matched;
+        }
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != 0 {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let mut base = &entry.szExeFile[..len];
+                if let Some(pos) = base.iter().rposition(|&c| c == b'\\' as u16) {
+                    base = &base[pos + 1..];
+                }
+                base = strip_exe_suffix_u16(base);
+                if u16_eq_ascii_ci(base, want_bytes) {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() {
+                        let alive = handle_is_alive(h);
+                        CloseHandle(h);
+                        if alive {
+                            matched.push(pid);
+                        }
+                    }
                 }
             }
-            if base.len() == want_bytes.len()
-                && base
-                    .iter()
-                    .zip(want_bytes.iter())
-                    .all(|(&w, &b)| w < 128 && (w as u8).to_ascii_lowercase() == b)
-            {
-                matched.push(pid);
+            if Process32NextW(snap, &mut entry) == 0 {
+                break;
             }
         }
     }
@@ -233,6 +254,7 @@ pub fn select_best_candidate(candidates: &[PidCandidate]) -> Option<PidCandidate
 }
 
 /// Find best alive PID matching process name (uses VRAM lookup when provided).
+#[allow(dead_code)]
 pub fn find_best_pid_by_name<F>(target: &str, mut vram_lookup: F) -> Option<PidCandidate>
 where
     F: FnMut(u32) -> u32,
@@ -265,6 +287,8 @@ pub struct TargetProcessHandle {
     logical_cpus: f64,
     prev_cpu_100ns: Option<u64>,
     prev_wall: Option<Instant>,
+    last_cpu_dpct: u32,
+    exited: bool,
 }
 
 impl TargetProcessHandle {
@@ -286,10 +310,15 @@ impl TargetProcessHandle {
             logical_cpus: get_logical_cpu_count() as f64,
             prev_cpu_100ns: None,
             prev_wall: None,
+            last_cpu_dpct: 0,
+            exited: false,
         })
     }
 
     pub fn is_alive(&self) -> bool {
+        if self.exited {
+            return false;
+        }
         unsafe { handle_is_alive(self.handle) }
     }
 
@@ -331,17 +360,31 @@ impl TargetProcessHandle {
                 let mut kernel: FILETIME = zeroed();
                 let mut user: FILETIME = zeroed();
                 if GetProcessTimes(self.handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                    if exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 {
+                        self.exited = true;
+                    }
                     let total_100ns = filetime_to_u64(kernel) + filetime_to_u64(user);
-                    if let (Some(prev_cpu), Some(prev_t)) = (self.prev_cpu_100ns, self.prev_wall) {
-                        let dt_100ns = now.duration_since(prev_t).as_nanos() as f64 / 100.0;
-                        if dt_100ns > 1000.0 && total_100ns >= prev_cpu {
-                            let dcpu = (total_100ns - prev_cpu) as f64;
-                            let pct = (dcpu / (dt_100ns * self.logical_cpus)) * 100.0;
-                            s.target_cpu_dpct = (pct.clamp(0.0, 100.0) * 10.0).round() as u32;
+                    match (self.prev_cpu_100ns, self.prev_wall) {
+                        (Some(prev_cpu), Some(prev_t)) => {
+                            let dt_100ns = now.duration_since(prev_t).as_nanos() as f64 / 100.0;
+                            // Minimum 100ms integration window eliminates 15.625ms Windows tick aliasing at >10Hz
+                            if dt_100ns >= 1_000_000.0 {
+                                if total_100ns >= prev_cpu {
+                                    let dcpu = (total_100ns - prev_cpu) as f64;
+                                    let pct = (dcpu / (dt_100ns * self.logical_cpus)) * 100.0;
+                                    self.last_cpu_dpct =
+                                        (pct.clamp(0.0, 100.0) * 10.0).round() as u32;
+                                }
+                                self.prev_cpu_100ns = Some(total_100ns);
+                                self.prev_wall = Some(now);
+                            }
+                            s.target_cpu_dpct = self.last_cpu_dpct;
+                        }
+                        _ => {
+                            self.prev_cpu_100ns = Some(total_100ns);
+                            self.prev_wall = Some(now);
                         }
                     }
-                    self.prev_cpu_100ns = Some(total_100ns);
-                    self.prev_wall = Some(now);
                 }
             }
         }

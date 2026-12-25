@@ -11,8 +11,8 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
     CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
     EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_EVENT_ID,
-    EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
+    EVENT_FILTER_TYPE_EVENT_ID, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
     PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
@@ -32,70 +32,91 @@ const INVALID_PROCESSTRACE_HANDLE_VAL: u64 = u64::MAX;
 /// Sentinel PID meaning "waiting for --proc target; drop all ETW events before touching ring".
 pub const ETW_PID_PAUSED: u32 = u32::MAX;
 
-/// Power-of-2 lock-free SPSC ring buffer (~12 KB fixed memory, 0 heap allocs on hot path).
-const RING_CAP: usize = 1024;
+/// Power-of-2 lock-free SPSC ring buffer (~64 KB fixed memory, 0 heap allocs on hot path).
+const RING_CAP: usize = 4096;
 const RING_MASK: usize = RING_CAP - 1;
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+#[repr(C, align(16))]
+struct RingSlot {
+    qpc: AtomicU64,
+    pid: AtomicU32,
+}
+
+impl RingSlot {
+    const fn new() -> Self {
+        Self {
+            qpc: AtomicU64::new(0),
+            pid: AtomicU32::new(0),
+        }
+    }
+}
+
 pub struct SpscFrameRing {
-    qpc: [AtomicU64; RING_CAP],
-    pid: [AtomicU32; RING_CAP],
-    head: AtomicUsize, // written only by ETW producer thread
-    tail: AtomicUsize, // written only by main consumer thread
-    dropped: AtomicU64,
+    slots: [RingSlot; RING_CAP],
+    head: CachePadded<AtomicUsize>,        // written only by ETW producer thread
+    cached_tail: CachePadded<AtomicUsize>, // producer-side cached consumer tail
+    tail: CachePadded<AtomicUsize>,        // written only by main consumer thread
+    dropped: CachePadded<AtomicU64>,       // written only by ETW producer thread
 }
 
 impl SpscFrameRing {
     pub fn new() -> Box<Self> {
-        // Heap-allocate once at startup so we never blow stack space
-        let qpc = std::array::from_fn(|_| AtomicU64::new(0));
-        let pid = std::array::from_fn(|_| AtomicU32::new(0));
+        // Heap-allocate once at startup so we never keep large arrays on stack frames
+        let slots = std::array::from_fn(|_| RingSlot::new());
         Box::new(Self {
-            qpc,
-            pid,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            dropped: AtomicU64::new(0),
+            slots,
+            head: CachePadded(AtomicUsize::new(0)),
+            cached_tail: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
+            dropped: CachePadded(AtomicU64::new(0)),
         })
     }
 
     #[inline]
     pub fn push(&self, ts_qpc: u64, proc_id: u32) {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Relaxed);
+        let mut tail = self.cached_tail.0.load(Ordering::Relaxed);
         if head.wrapping_sub(tail) >= RING_CAP {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+            tail = self.tail.0.load(Ordering::Acquire);
+            self.cached_tail.0.store(tail, Ordering::Relaxed);
+            if head.wrapping_sub(tail) >= RING_CAP {
+                let d = self.dropped.0.load(Ordering::Relaxed);
+                self.dropped.0.store(d.wrapping_add(1), Ordering::Relaxed);
+                return;
+            }
         }
-        let slot = head & RING_MASK;
-        self.qpc[slot].store(ts_qpc, Ordering::Relaxed);
-        self.pid[slot].store(proc_id, Ordering::Relaxed);
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        let slot = &self.slots[head & RING_MASK];
+        slot.qpc.store(ts_qpc, Ordering::Relaxed);
+        slot.pid.store(proc_id, Ordering::Relaxed);
+        self.head.0.store(head.wrapping_add(1), Ordering::Release);
     }
 
     /// Drain all currently available `(qpc, pid)` pairs into `cb`.
     #[inline]
     pub fn drain<F: FnMut(u64, u32)>(&self, mut cb: F) {
-        let mut tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
         while tail != head {
-            let slot = tail & RING_MASK;
-            let ts = self.qpc[slot].load(Ordering::Relaxed);
-            let pid = self.pid[slot].load(Ordering::Relaxed);
+            let slot = &self.slots[tail & RING_MASK];
+            let ts = slot.qpc.load(Ordering::Relaxed);
+            let pid = slot.pid.load(Ordering::Relaxed);
             cb(ts, pid);
             tail = tail.wrapping_add(1);
         }
-        self.tail.store(tail, Ordering::Release);
+        self.tail.0.store(tail, Ordering::Release);
     }
 
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.dropped.0.load(Ordering::Relaxed)
     }
 
-    /// Discard any buffered entries and reset dropped counter (called on initial bind / probe reset).
-    pub fn clear_and_reset_dropped(&self) {
-        let head = self.head.load(Ordering::Acquire);
-        self.tail.store(head, Ordering::Release);
-        self.dropped.store(0, Ordering::Relaxed);
+    /// Discard any buffered entries without writing to producer-owned `dropped` counter.
+    pub fn clear(&self) {
+        let head = self.head.0.load(Ordering::Acquire);
+        self.tail.0.store(head, Ordering::Release);
     }
 }
 
@@ -140,16 +161,17 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
 
     // Fast PID filter first (~2 ns for non-target processes)
     let pid = rec.EventHeader.ProcessId;
-    let tpid = ctx.target_pid.load(Ordering::Relaxed);
+    let tpid = ctx.target_pid.load(Ordering::Acquire);
     if tpid == ETW_PID_PAUSED || (tpid != 0 && pid != tpid) {
         return;
     }
 
-    let id = rec.EventHeader.EventDescriptor.Id;
     let prov = &rec.EventHeader.ProviderId;
-    let is_present = (guid_eq(prov, &GUID_DXGI)
-        && (id == DXGI_EVENT_PRESENT_START || id == DXGI_EVENT_PRESENT_MPO_START))
-        || (guid_eq(prov, &GUID_D3D9) && id == D3D9_EVENT_PRESENT_START);
+    let is_present = match rec.EventHeader.EventDescriptor.Id {
+        DXGI_EVENT_PRESENT_START | DXGI_EVENT_PRESENT_MPO_START => guid_eq(prov, &GUID_DXGI),
+        D3D9_EVENT_PRESENT_START => guid_eq(prov, &GUID_D3D9),
+        _ => false,
+    };
 
     if is_present {
         let ts = rec.EventHeader.TimeStamp as u64;
@@ -173,10 +195,10 @@ fn build_trace_properties(name_wide_len: usize) -> Vec<u8> {
         props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         props.Wnode.ClientContext = 1; // QPC clock resolution
         props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        // Phase 2 tight buffer tuning: ~64-128 KB total kernel/user footprint
-        props.BufferSize = 16; // 16 KB per buffer
+        // Buffer tuning: 32 KB * 2..16 buffers = 64-512 KB max kernel footprint
+        props.BufferSize = 32; // 32 KB per buffer
         props.MinimumBuffers = 2;
-        props.MaximumBuffers = 4;
+        props.MaximumBuffers = 16;
         props.FlushTimer = 1; // 1s max flush latency
         props.LoggerNameOffset = props_size as u32;
     }
@@ -312,6 +334,7 @@ pub struct EtwSession {
     trace_handle: PROCESSTRACE_HANDLE,
     pub ctx: Arc<EtwSharedContext>,
     thread: Option<JoinHandle<()>>,
+    stopped: bool,
 }
 
 impl EtwSession {
@@ -432,13 +455,72 @@ impl EtwSession {
                 trace_handle,
                 ctx,
                 thread: Some(thread),
+                stopped: false,
             })
         }
+    }
+
+    /// Query kernel ETW session lost-event and lost-buffer counters.
+    #[allow(dead_code)]
+    pub fn query_lost_stats(&self) -> (u32, u32) {
+        if self.stopped {
+            return (0, 0);
+        }
+        let mut buf = build_trace_properties(self.session_name_wide.len());
+        unsafe {
+            let props_ptr = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            let rc = ControlTraceW(
+                self.control_handle,
+                self.session_name_wide.as_ptr(),
+                props_ptr,
+                EVENT_TRACE_CONTROL_QUERY,
+            );
+            if rc == ERROR_SUCCESS {
+                let props = &*props_ptr;
+                return (props.EventsLost, props.RealTimeBuffersLost);
+            }
+        }
+        (0, 0)
+    }
+
+    /// Stop the kernel session before setting `stopping`, allowing trailing flushed events
+    /// to enter the ring, then join the consumer thread and return `(EventsLost, RealTimeBuffersLost)`.
+    pub fn stop_and_drain(mut self) -> (u32, u32) {
+        let mut lost = (0u32, 0u32);
+        if !self.stopped {
+            self.stopped = true;
+            unsafe {
+                let mut stop_buf = build_trace_properties(self.session_name_wide.len());
+                let stop_ptr = stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+                let rc = ControlTraceW(
+                    self.control_handle,
+                    self.session_name_wide.as_ptr(),
+                    stop_ptr,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+                if rc == ERROR_SUCCESS {
+                    let props = &*stop_ptr;
+                    lost = (props.EventsLost, props.RealTimeBuffersLost);
+                }
+            }
+            if let Some(th) = self.thread.take() {
+                let _ = th.join();
+            }
+            self.ctx.stopping.store(true, Ordering::Release);
+            unsafe {
+                let _ = CloseTrace(self.trace_handle);
+            }
+        }
+        lost
     }
 }
 
 impl Drop for EtwSession {
     fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         self.ctx.stopping.store(true, Ordering::Release);
         unsafe {
             let mut stop_buf = build_trace_properties(self.session_name_wide.len());
@@ -461,14 +543,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_clear_and_reset_dropped_works() {
+    fn ring_clear_discards_without_modifying_dropped() {
         let ring = SpscFrameRing::new();
         for i in 0..(RING_CAP + 50) {
             ring.push(i as u64, 42);
         }
         assert_eq!(ring.dropped_count(), 50);
-        ring.clear_and_reset_dropped();
-        assert_eq!(ring.dropped_count(), 0);
+        ring.clear();
+        assert_eq!(ring.dropped_count(), 50);
         let mut drained = 0usize;
         ring.drain(|_, _| drained += 1);
         assert_eq!(drained, 0);

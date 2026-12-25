@@ -27,6 +27,25 @@ pub enum Commands {
     Compact(CompactArgs),
     /// Export lossless raw CSV slice for a time window from a .vmon file
     Slice(SliceArgs),
+    /// Compare two .vmon recordings (A/B diff) as JSON or Markdown
+    Diff {
+        /// Baseline .vmon file (A)
+        a: PathBuf,
+        /// Comparison .vmon file (B)
+        b: PathBuf,
+        /// Format output as a Markdown report instead of JSON
+        #[arg(long)]
+        markdown: bool,
+        /// Start offset in seconds
+        #[arg(long = "from", alias = "from-s")]
+        from_s: Option<f64>,
+        /// End offset in seconds
+        #[arg(long = "to", alias = "to-s")]
+        to_s: Option<f64>,
+        /// Write output (JSON or Markdown) to file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Inspect .vmon file metadata, blocks, compression ratio, and recorded events
     Inspect { file: PathBuf },
     /// Report host sensor availability (NVML/PDH) and CLI capabilities as JSON
@@ -64,6 +83,7 @@ pub struct RecordArgs {
     pub exit_grace_ms: u64,
 
     /// Ignore short probe spawns (<5s and <100MB local VRAM) and keep waiting (default: enabled in --proc mode)
+    #[allow(dead_code)] // Retained for CLI flag compatibility; probe-ignoring is enabled by default unless --no-ignore-probe is set
     #[arg(long)]
     pub ignore_probe: bool,
 

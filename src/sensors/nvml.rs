@@ -1,5 +1,7 @@
 use libloading::{Library, Symbol};
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -54,6 +56,11 @@ pub struct NvmlSensor {
     fn_get_pcie: Option<FnGetPcie>,
     pub gpu_name: String,
     pub card_total_mb: u32,
+    last_ext_at: Cell<Option<Instant>>,
+    cached_temp_c: Cell<u32>,
+    cached_power_dw: Cell<u32>,
+    cached_throttle_mask: Cell<u32>,
+    throttle_cached: Cell<bool>,
 }
 
 unsafe impl Send for NvmlSensor {}
@@ -137,6 +144,11 @@ impl NvmlSensor {
                 fn_get_pcie,
                 gpu_name,
                 card_total_mb,
+                last_ext_at: Cell::new(None),
+                cached_temp_c: Cell::new(0),
+                cached_power_dw: Cell::new(0),
+                cached_throttle_mask: Cell::new(0),
+                throttle_cached: Cell::new(false),
             })
         }
     }
@@ -153,25 +165,45 @@ impl NvmlSensor {
                 s.gpu_util_pct = util.gpu;
                 s.mem_util_pct = util.memory;
             }
-            let mut temp = 0u32;
-            if (self.fn_get_temp)(self.device, 0, &mut temp) == 0 {
-                s.temp_c = temp;
-            }
-            let mut pwr_mw = 0u32;
-            if (self.fn_get_power)(self.device, &mut pwr_mw) == 0 {
-                s.power_dw = (pwr_mw + 50) / 100; // milliwatts -> 0.1 W
-            }
             let mut clk = 0u32;
             if (self.fn_get_clock)(self.device, 0, &mut clk) == 0 {
                 s.gpu_clock_mhz = clk;
             }
-            if include_ext {
-                if let Some(f) = self.fn_get_throttle {
-                    let mut mask = 0u64;
-                    if f(self.device, &mut mask) == 0 {
-                        s.throttle_mask = (mask & 0xFFFF_FFFF) as u32;
+            let now = Instant::now();
+            let need_throttle = include_ext && !self.throttle_cached.get();
+            let should_refresh = match self.last_ext_at.get() {
+                None => true,
+                Some(prev) => now.duration_since(prev) >= Duration::from_millis(90),
+            };
+            if should_refresh || need_throttle {
+                if should_refresh {
+                    let mut temp = 0u32;
+                    if (self.fn_get_temp)(self.device, 0, &mut temp) == 0 {
+                        self.cached_temp_c.set(temp);
+                    }
+                    let mut pwr_mw = 0u32;
+                    if (self.fn_get_power)(self.device, &mut pwr_mw) == 0 {
+                        self.cached_power_dw.set((pwr_mw + 50) / 100); // milliwatts -> 0.1 W
+                    }
+                    self.last_ext_at.set(Some(now));
+                    if !include_ext {
+                        self.throttle_cached.set(false);
                     }
                 }
+                if include_ext {
+                    if let Some(f) = self.fn_get_throttle {
+                        let mut mask = 0u64;
+                        if f(self.device, &mut mask) == 0 {
+                            self.cached_throttle_mask.set((mask & 0xFFFF_FFFF) as u32);
+                        }
+                    }
+                    self.throttle_cached.set(true);
+                }
+            }
+            s.temp_c = self.cached_temp_c.get();
+            s.power_dw = self.cached_power_dw.get();
+            if include_ext {
+                s.throttle_mask = self.cached_throttle_mask.get();
                 if include_pcie {
                     if let Some(f) = self.fn_get_pcie {
                         let mut tx = 0u32;

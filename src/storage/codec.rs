@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 4] = b"VMON";
@@ -16,6 +16,12 @@ pub const CH_ALL: u32 = CH_GPU | CH_GPU_EXT | CH_VRAM_PROC | CH_RAM | CH_CPU | C
 
 const TAG_SAMPLE_BLOCK: u8 = 0x01;
 const TAG_EVENT_BLOCK: u8 = 0x02;
+const TAG_BLOCK_INDEX: u8 = 0x03;
+const INDEX_FOOTER_MAGIC: &[u8; 4] = b"VIDX";
+
+const MAX_META_LEN: usize = 16 * 1024 * 1024;
+const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+const MAX_RAW_LEN: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmonMeta {
@@ -80,7 +86,9 @@ pub struct VmonData {
     pub meta: VmonMeta,
     pub samples: Vec<Sample>,
     pub events: Vec<EventRecord>,
+    #[allow(dead_code)]
     pub sample_blocks: usize,
+    #[allow(dead_code)]
     pub event_blocks: usize,
     pub file_bytes: u64,
 }
@@ -94,15 +102,33 @@ fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     out.push(v as u8);
 }
 
-#[inline]
+#[inline(always)]
 fn decode_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    while *pos < data.len() {
-        let b = data[*pos];
-        *pos += 1;
+    let p = *pos;
+    if p >= data.len() {
+        return None;
+    }
+    let b0 = data[p];
+    if b0 < 0x80 {
+        *pos = p + 1;
+        return Some(b0 as u64);
+    }
+    if p + 1 < data.len() {
+        let b1 = data[p + 1];
+        if b1 < 0x80 {
+            *pos = p + 2;
+            return Some(((b0 & 0x7F) as u64) | ((b1 as u64) << 7));
+        }
+    }
+    let mut result = (b0 & 0x7F) as u64;
+    let mut shift = 7u32;
+    let mut idx = p + 1;
+    while idx < data.len() {
+        let b = data[idx];
+        idx += 1;
         result |= ((b & 0x7F) as u64) << shift;
         if (b & 0x80) == 0 {
+            *pos = idx;
             return Some(result);
         }
         shift += 7;
@@ -150,6 +176,25 @@ fn decode_column_into(data: &[u8], pos: &mut usize, n: usize, out: &mut Vec<u32>
     true
 }
 
+#[inline]
+fn decode_column_apply<F: FnMut(&mut Sample, u32)>(
+    data: &[u8],
+    pos: &mut usize,
+    block: &mut [Sample],
+    mut setter: F,
+) -> bool {
+    let mut prev: i64 = 0;
+    for s in block.iter_mut() {
+        let Some(zz) = decode_varint(data, pos) else {
+            return false;
+        };
+        let v = prev + zigzag_dec(zz);
+        prev = v;
+        setter(s, v.max(0) as u32);
+    }
+    true
+}
+
 /// Encode a slice of samples into columnar delta + zigzag-varint bytes (also used by `bench`).
 pub fn encode_samples_columnar(samples: &[Sample], channel_mask: u32, out: &mut Vec<u8>) {
     out.clear();
@@ -192,12 +237,48 @@ pub fn encode_samples_columnar(samples: &[Sample], channel_mask: u32, out: &mut 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockIndexEntry {
+    pub file_offset: u64,
+    pub start_t_ms: u32,
+    pub end_t_ms: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VmonInspectInfo {
+    pub meta: VmonMeta,
+    pub sample_count: usize,
+    pub event_count: usize,
+    pub block_count: usize,
+    pub duration_ms: u32,
+    pub file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextBlockHeader {
+    Sample {
+        payload_len: usize,
+    },
+    Event {
+        payload_len: usize,
+    },
+    Other {
+        tag: u8,
+        payload_len: usize,
+    },
+}
+
 pub struct VmonWriter {
     writer: BufWriter<File>,
     channel_mask: u32,
     compressor: zstd::bulk::Compressor<'static>,
     raw_scratch: Vec<u8>,
     comp_scratch: Vec<u8>,
+    bytes_written: u64,
+    cur_t_ms: u64,
+    block_index: Vec<BlockIndexEntry>,
+    finished: bool,
     pub blocks_written: usize,
     pub total_samples: usize,
     pub total_events: usize,
@@ -240,6 +321,10 @@ impl VmonWriter {
             compressor,
             raw_scratch: Vec::with_capacity(8 * 1024),
             comp_scratch: Vec::with_capacity(8 * 1024),
+            bytes_written: 16 + meta_bytes.len() as u64,
+            cur_t_ms: 0,
+            block_index: Vec::new(),
+            finished: false,
             blocks_written: 0,
             total_samples: 0,
             total_events: 0,
@@ -260,6 +345,13 @@ impl VmonWriter {
             .compressor
             .compress_to_buffer(&self.raw_scratch, &mut self.comp_scratch)?;
 
+        let file_offset = self.bytes_written;
+        let start_t_ms = (self.cur_t_ms + samples[0].dt_ms as u64).min(u32::MAX as u64) as u32;
+        for s in samples {
+            self.cur_t_ms += s.dt_ms as u64;
+        }
+        let end_t_ms = self.cur_t_ms.min(u32::MAX as u64) as u32;
+
         let payload_len = (8 + comp_len) as u32;
         self.writer.write_all(&[TAG_SAMPLE_BLOCK])?;
         self.writer.write_all(&payload_len.to_le_bytes())?;
@@ -269,6 +361,13 @@ impl VmonWriter {
         self.writer.write_all(&self.comp_scratch[..comp_len])?;
         self.writer.flush()?;
 
+        self.bytes_written += 5 + payload_len as u64;
+        self.block_index.push(BlockIndexEntry {
+            file_offset,
+            start_t_ms,
+            end_t_ms,
+            count: samples.len() as u32,
+        });
         self.blocks_written += 1;
         self.total_samples += samples.len();
         Ok(())
@@ -309,177 +408,695 @@ impl VmonWriter {
         self.writer.write_all(&self.comp_scratch[..comp_len])?;
         self.writer.flush()?;
 
+        self.bytes_written += 5 + payload_len as u64;
         self.total_events += events.len();
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush()
     }
+
+    fn write_index_if_needed(&mut self) -> std::io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+
+        let idx_offset = self.bytes_written;
+        let entry_count = self.block_index.len() as u32;
+        let payload_len = (4 + self.block_index.len() * 20 + 12) as u32;
+
+        self.writer.write_all(&[TAG_BLOCK_INDEX])?;
+        self.writer.write_all(&payload_len.to_le_bytes())?;
+        self.writer.write_all(&entry_count.to_le_bytes())?;
+        for e in &self.block_index {
+            self.writer.write_all(&e.file_offset.to_le_bytes())?;
+            self.writer.write_all(&e.start_t_ms.to_le_bytes())?;
+            self.writer.write_all(&e.end_t_ms.to_le_bytes())?;
+            self.writer.write_all(&e.count.to_le_bytes())?;
+        }
+        self.writer.write_all(&idx_offset.to_le_bytes())?;
+        self.writer.write_all(INDEX_FOOTER_MAGIC)?;
+        self.writer.flush()?;
+        self.bytes_written += 5 + payload_len as u64;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<()> {
+        self.write_index_if_needed()
+    }
 }
 
-pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
-    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let file = File::open(path).map_err(|e| format!("failed to open {:?}: {e}", path))?;
-    let mut r = BufReader::with_capacity(64 * 1024, file);
+impl Drop for VmonWriter {
+    fn drop(&mut self) {
+        let _ = self.write_index_if_needed();
+    }
+}
 
-    let mut hdr = [0u8; 16];
-    r.read_exact(&mut hdr)
-        .map_err(|e| format!("failed to read header: {e}"))?;
-    if &hdr[0..4] != MAGIC {
-        return Err("invalid VMON magic bytes".to_string());
+pub struct VmonStreamReader {
+    reader: BufReader<File>,
+    channel_mask: u32,
+    meta: VmonMeta,
+    file_bytes: u64,
+    #[allow(dead_code)]
+    header_end: u64,
+    index: Option<Vec<BlockIndexEntry>>,
+    decompressor: zstd::bulk::Decompressor<'static>,
+    payload_buf: Vec<u8>,
+    raw_buf: Vec<u8>,
+    col_buf: Vec<u32>,
+    cur_t_ms: u64,
+    eof_or_truncated: bool,
+}
+
+impl VmonStreamReader {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+        let mut hdr = [0u8; 16];
+        reader.read_exact(&mut hdr)?;
+        if &hdr[0..4] != MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid VMON magic bytes",
+            ));
+        }
+        let version = hdr[4];
+        if version != FORMAT_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported VMON version: {version}"),
+            ));
+        }
+        let channel_mask = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let meta_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        if meta_len > MAX_META_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("meta_len {meta_len} exceeds {MAX_META_LEN} byte limit"),
+            ));
+        }
+        let mut meta_buf = vec![0u8; meta_len];
+        reader.read_exact(&mut meta_buf)?;
+        let meta: VmonMeta = serde_json::from_slice(&meta_buf).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid metadata json: {e}"),
+            )
+        })?;
+        let header_end = 16 + meta_len as u64;
+        let index = Self::try_read_trailing_index(&mut reader, header_end, file_bytes)?;
+
+        let decompressor = zstd::bulk::Decompressor::new()?;
+
+        Ok(Self {
+            reader,
+            channel_mask,
+            meta,
+            file_bytes,
+            header_end,
+            index,
+            decompressor,
+            payload_buf: Vec::with_capacity(16 * 1024),
+            raw_buf: Vec::with_capacity(32 * 1024),
+            col_buf: Vec::with_capacity(512),
+            cur_t_ms: 0,
+            eof_or_truncated: false,
+        })
     }
-    let version = hdr[4];
-    if version != FORMAT_VERSION {
-        return Err(format!("unsupported VMON version: {version}"));
+
+    fn try_read_trailing_index(
+        reader: &mut BufReader<File>,
+        header_end: u64,
+        file_bytes: u64,
+    ) -> std::io::Result<Option<Vec<BlockIndexEntry>>> {
+        // Minimum TAG_BLOCK_INDEX size: 5 (header) + 4 (count) + 12 (footer) = 21 bytes
+        if file_bytes < header_end + 21 {
+            return Ok(None);
+        }
+
+        let mut parsed = None;
+        if reader.seek(SeekFrom::Start(file_bytes - 12)).is_ok() {
+            let mut tail = [0u8; 12];
+            if reader.read_exact(&mut tail).is_ok() && &tail[8..12] == INDEX_FOOTER_MAGIC {
+                let idx_offset = u64::from_le_bytes(tail[0..8].try_into().unwrap());
+                if idx_offset >= header_end
+                    && idx_offset + 21 <= file_bytes
+                    && reader.seek(SeekFrom::Start(idx_offset)).is_ok()
+                {
+                    let mut tag_len = [0u8; 5];
+                    if reader.read_exact(&mut tag_len).is_ok() && tag_len[0] == TAG_BLOCK_INDEX {
+                        let payload_len =
+                            u32::from_le_bytes(tag_len[1..5].try_into().unwrap()) as usize;
+                        if payload_len >= 16
+                            && payload_len <= MAX_PAYLOAD_LEN
+                            && idx_offset + 5 + payload_len as u64 == file_bytes
+                        {
+                            let mut buf = vec![0u8; payload_len];
+                            if reader.read_exact(&mut buf).is_ok() {
+                                let count =
+                                    u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+                                if 4 + count.saturating_mul(20) + 12 == payload_len {
+                                    let mut entries = Vec::with_capacity(count);
+                                    let mut pos = 4usize;
+                                    for _ in 0..count {
+                                        let file_offset = u64::from_le_bytes(
+                                            buf[pos..pos + 8].try_into().unwrap(),
+                                        );
+                                        let start_t_ms = u32::from_le_bytes(
+                                            buf[pos + 8..pos + 12].try_into().unwrap(),
+                                        );
+                                        let end_t_ms = u32::from_le_bytes(
+                                            buf[pos + 12..pos + 16].try_into().unwrap(),
+                                        );
+                                        let bcount = u32::from_le_bytes(
+                                            buf[pos + 16..pos + 20].try_into().unwrap(),
+                                        );
+                                        pos += 20;
+                                        entries.push(BlockIndexEntry {
+                                            file_offset,
+                                            start_t_ms,
+                                            end_t_ms,
+                                            count: bcount,
+                                        });
+                                    }
+                                    parsed = Some(entries);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        reader.seek(SeekFrom::Start(header_end))?;
+        Ok(parsed)
     }
-    let channel_mask = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    let meta_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-    let mut meta_buf = vec![0u8; meta_len];
-    r.read_exact(&mut meta_buf)
-        .map_err(|e| format!("failed to read metadata: {e}"))?;
-    let meta: VmonMeta =
-        serde_json::from_slice(&meta_buf).map_err(|e| format!("invalid metadata json: {e}"))?;
+
+    #[inline]
+    pub fn channel_mask(&self) -> u32 {
+        self.channel_mask
+    }
+
+    #[inline]
+    pub fn meta(&self) -> &VmonMeta {
+        &self.meta
+    }
+
+    #[inline]
+    pub fn file_bytes(&self) -> u64 {
+        self.file_bytes
+    }
+
+    #[inline]
+    pub fn block_index(&self) -> Option<&[BlockIndexEntry]> {
+        self.index.as_deref()
+    }
+
+    #[inline]
+    pub fn cur_t_ms(&self) -> u64 {
+        self.cur_t_ms
+    }
+
+    /// Seek directly to the first sample block whose `end_t_ms >= target_t_ms` using the trailing index.
+    /// Returns `Ok(true)` if an index was present and seek succeeded, `Ok(false)` if no index is present.
+    pub fn seek_to_time_ms(&mut self, target_t_ms: u64) -> std::io::Result<bool> {
+        let Some(ref idx) = self.index else {
+            return Ok(false);
+        };
+        let block_i = idx.partition_point(|e| (e.end_t_ms as u64) < target_t_ms);
+        if block_i >= idx.len() {
+            self.reader.seek(SeekFrom::End(0))?;
+            self.cur_t_ms = idx.last().map(|e| e.end_t_ms as u64).unwrap_or(0);
+            self.eof_or_truncated = true;
+            return Ok(true);
+        }
+        let entry = idx[block_i];
+        if entry.file_offset < self.header_end || entry.file_offset >= self.file_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "block index entry offset out of bounds",
+            ));
+        }
+        let prev_end = if block_i == 0 {
+            0
+        } else {
+            idx[block_i - 1].end_t_ms as u64
+        };
+        self.reader.seek(SeekFrom::Start(entry.file_offset))?;
+        self.cur_t_ms = prev_end;
+        self.eof_or_truncated = false;
+        Ok(true)
+    }
+
+    /// Reset cursor to the beginning of the block stream.
+    #[allow(dead_code)]
+    pub fn rewind(&mut self) -> std::io::Result<()> {
+        self.reader.seek(SeekFrom::Start(self.header_end))?;
+        self.cur_t_ms = 0;
+        self.eof_or_truncated = false;
+        Ok(())
+    }
+
+    pub fn next_block_header(&mut self) -> std::io::Result<Option<NextBlockHeader>> {
+        if self.eof_or_truncated {
+            return Ok(None);
+        }
+        let mut tag_len = [0u8; 5];
+        match self.reader.read_exact(&mut tag_len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.eof_or_truncated = true;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+        let tag = tag_len[0];
+        let payload_len = u32::from_le_bytes(tag_len[1..5].try_into().unwrap()) as usize;
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("block payload_len {payload_len} exceeds {MAX_PAYLOAD_LEN} byte limit"),
+            ));
+        }
+        let hdr = match tag {
+            TAG_SAMPLE_BLOCK => NextBlockHeader::Sample { payload_len },
+            TAG_EVENT_BLOCK => NextBlockHeader::Event { payload_len },
+            _ => NextBlockHeader::Other { tag, payload_len },
+        };
+        Ok(Some(hdr))
+    }
+
+    pub fn skip_payload(&mut self, payload_len: usize) -> std::io::Result<()> {
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("block payload_len {payload_len} exceeds {MAX_PAYLOAD_LEN} byte limit"),
+            ));
+        }
+        self.reader.seek_relative(payload_len as i64)
+    }
+
+    pub fn read_payload(&mut self, payload_len: usize) -> std::io::Result<bool> {
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("block payload_len {payload_len} exceeds {MAX_PAYLOAD_LEN} byte limit"),
+            ));
+        }
+        self.payload_buf.resize(payload_len, 0);
+        match self.reader.read_exact(&mut self.payload_buf) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.eof_or_truncated = true;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn decompress_payload_into_raw(&mut self, header_bytes: usize, raw_len: usize) -> std::io::Result<usize> {
+        if raw_len > MAX_RAW_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("block raw_len {raw_len} exceeds {MAX_RAW_LEN} byte limit"),
+            ));
+        }
+        if self.raw_buf.len() < raw_len {
+            self.raw_buf.resize(raw_len, 0);
+        }
+        match self
+            .decompressor
+            .decompress_to_buffer(&self.payload_buf[header_bytes..], &mut self.raw_buf[..raw_len])
+        {
+            Ok(written) => Ok(written),
+            Err(_) => {
+                self.eof_or_truncated = true;
+                Ok(usize::MAX)
+            }
+        }
+    }
+
+    /// Decode the currently loaded `TAG_SAMPLE_BLOCK` payload and append samples to `out`.
+    /// Returns `Ok(false)` on truncated/corrupt zstd payload (crash recovery).
+    #[allow(dead_code)]
+    pub fn decode_sample_block_append(&mut self, out: &mut Vec<Sample>) -> std::io::Result<bool> {
+        self.decode_sample_block_inner(None, out)
+    }
+
+    /// Clear `out` and decode the currently loaded `TAG_SAMPLE_BLOCK` payload into `out`.
+    pub fn decode_sample_block_into(&mut self, out: &mut Vec<Sample>) -> std::io::Result<bool> {
+        out.clear();
+        self.decode_sample_block_inner(None, out)
+    }
+
+    /// Clear `out` and decode the currently loaded `TAG_SAMPLE_BLOCK` payload only if its
+    /// time range reaches `min_t_ms`; otherwise advances `cur_t_ms` using only `dt_ms`.
+    pub fn decode_sample_block_if_reaches(
+        &mut self,
+        min_t_ms: u64,
+        out: &mut Vec<Sample>,
+    ) -> std::io::Result<bool> {
+        out.clear();
+        self.decode_sample_block_inner(Some(min_t_ms), out)
+    }
+
+    /// Decode only the `dt_ms` column of the currently loaded `TAG_SAMPLE_BLOCK` payload,
+    /// advancing `cur_t_ms` and returning `(sample_count, true)` (or `(0, false)` if truncated).
+    pub fn skip_sample_block_dt_only(&mut self) -> std::io::Result<(usize, bool)> {
+        if self.payload_buf.len() < 8 {
+            return Ok((0, false));
+        }
+        let n = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
+        let raw_len = u32::from_le_bytes(self.payload_buf[4..8].try_into().unwrap()) as usize;
+        if raw_len > MAX_RAW_LEN || n > raw_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid sample block header bounds",
+            ));
+        }
+        let written = self.decompress_payload_into_raw(8, raw_len)?;
+        if written == usize::MAX {
+            return Ok((0, false));
+        }
+        let raw = &self.raw_buf[..written];
+        let mut pos = 0usize;
+        if !decode_column_into(raw, &mut pos, n, &mut self.col_buf) {
+            self.eof_or_truncated = true;
+            return Ok((0, false));
+        }
+        for &dt in &self.col_buf {
+            self.cur_t_ms += dt as u64;
+        }
+        Ok((n, true))
+    }
+
+    fn decode_sample_block_inner(
+        &mut self,
+        min_t_ms: Option<u64>,
+        out: &mut Vec<Sample>,
+    ) -> std::io::Result<bool> {
+        if self.payload_buf.len() < 8 {
+            return Ok(false);
+        }
+        let n = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
+        let raw_len = u32::from_le_bytes(self.payload_buf[4..8].try_into().unwrap()) as usize;
+        if raw_len > MAX_RAW_LEN || n > raw_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid sample block header bounds",
+            ));
+        }
+        let written = self.decompress_payload_into_raw(8, raw_len)?;
+        if written == usize::MAX {
+            return Ok(false);
+        }
+        let raw = &self.raw_buf[..written];
+        let mut pos = 0usize;
+        if !decode_column_into(raw, &mut pos, n, &mut self.col_buf) {
+            self.eof_or_truncated = true;
+            return Ok(false);
+        }
+
+        if let Some(min_ms) = min_t_ms {
+            let sum_dt: u64 = self.col_buf.iter().map(|&dt| dt as u64).sum();
+            if self.cur_t_ms + sum_dt < min_ms {
+                self.cur_t_ms += sum_dt;
+                return Ok(true);
+            }
+        }
+
+        let base_idx = out.len();
+        out.reserve(n);
+        for &dt in &self.col_buf {
+            self.cur_t_ms += dt as u64;
+            out.push(Sample {
+                t_ms: self.cur_t_ms,
+                dt_ms: dt,
+                ..Default::default()
+            });
+        }
+        let block = &mut out[base_idx..];
+
+        macro_rules! read_col {
+            ($field:ident) => {
+                if !decode_column_apply(raw, &mut pos, block, |s, v| s.$field = v) {
+                    out.truncate(base_idx);
+                    self.eof_or_truncated = true;
+                    return Ok(false);
+                }
+            };
+            ($field:ident as $ty:ty) => {
+                if !decode_column_apply(raw, &mut pos, block, |s, v| s.$field = v as $ty) {
+                    out.truncate(base_idx);
+                    self.eof_or_truncated = true;
+                    return Ok(false);
+                }
+            };
+        }
+
+        let m = self.channel_mask;
+        if m & CH_GPU != 0 {
+            read_col!(card_used_mb);
+            read_col!(gpu_util_pct as u8);
+            read_col!(mem_util_pct as u8);
+            read_col!(temp_c as u16);
+            read_col!(power_dw as u16);
+            read_col!(gpu_clock_mhz as u16);
+        }
+        if m & CH_GPU_EXT != 0 {
+            read_col!(throttle_mask);
+            read_col!(pcie_tx_kb);
+            read_col!(pcie_rx_kb);
+        }
+        if m & CH_VRAM_PROC != 0 {
+            read_col!(adapter_ded_mb);
+            read_col!(target_local_mb);
+            read_col!(target_shared_mb);
+            read_col!(other_local_mb);
+            read_col!(other_shared_mb);
+        }
+        if m & CH_RAM != 0 {
+            read_col!(sys_ram_avail_mb);
+            read_col!(target_ram_ws_mb);
+            read_col!(target_ram_pm_mb);
+            read_col!(target_handles);
+        }
+        if m & CH_CPU != 0 {
+            read_col!(target_cpu_dpct as u16);
+        }
+        if m & CH_FPS != 0 {
+            read_col!(fps_dfps);
+            read_col!(frame_ms_avg_d);
+            read_col!(frame_ms_max_d);
+            read_col!(present_count as u16);
+        }
+
+        Ok(true)
+    }
+
+    pub fn decode_event_block_into<E: Extend<EventRecord>>(
+        &mut self,
+        out: &mut E,
+    ) -> std::io::Result<bool> {
+        if self.payload_buf.len() < 4 {
+            return Ok(true);
+        }
+        let raw_len = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
+        let written = self.decompress_payload_into_raw(4, raw_len)?;
+        if written == usize::MAX {
+            return Ok(false);
+        }
+        let raw = &self.raw_buf[..written];
+        if raw.len() < 4 {
+            return Ok(true);
+        }
+        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let mut pos = 4usize;
+        for _ in 0..count {
+            if pos + 10 > raw.len() {
+                break;
+            }
+            let t_ms = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let klen = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + klen + 2 > raw.len() {
+                break;
+            }
+            let kind = String::from_utf8_lossy(&raw[pos..pos + klen]).to_string();
+            pos += klen;
+            let dlen = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            pos += 2;
+            if pos + dlen > raw.len() {
+                break;
+            }
+            let data = String::from_utf8_lossy(&raw[pos..pos + dlen]).to_string();
+            pos += dlen;
+            out.extend(std::iter::once(EventRecord { t_ms, kind, data }));
+        }
+        Ok(true)
+    }
+
+    pub fn count_event_block(&mut self) -> std::io::Result<(usize, bool)> {
+        if self.payload_buf.len() < 4 {
+            return Ok((0, true));
+        }
+        let raw_len = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
+        let written = self.decompress_payload_into_raw(4, raw_len)?;
+        if written == usize::MAX {
+            return Ok((0, false));
+        }
+        let raw = &self.raw_buf[..written];
+        if raw.len() < 4 {
+            return Ok((0, true));
+        }
+        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        Ok((count, true))
+    }
+}
+
+pub fn inspect_vmon_streaming(path: &Path) -> std::io::Result<VmonInspectInfo> {
+    let mut r = VmonStreamReader::open(path)?;
+    let file_bytes = r.file_bytes();
+    let meta = r.meta().clone();
+
+    if let Some(idx) = r.block_index() {
+        let block_count = idx.len();
+        let sample_count: usize = idx.iter().map(|e| e.count as usize).sum();
+        let duration_ms = idx.last().map(|e| e.end_t_ms).unwrap_or(0);
+        let mut event_count = 0usize;
+
+        while let Some(hdr) = r.next_block_header()? {
+            match hdr {
+                NextBlockHeader::Event { payload_len } => {
+                    if !r.read_payload(payload_len)? {
+                        break;
+                    }
+                    let (cnt, ok) = r.count_event_block()?;
+                    event_count += cnt;
+                    if !ok {
+                        break;
+                    }
+                }
+                NextBlockHeader::Sample { payload_len }
+                | NextBlockHeader::Other { payload_len, .. } => {
+                    r.skip_payload(payload_len)?;
+                }
+            }
+        }
+
+        return Ok(VmonInspectInfo {
+            meta,
+            sample_count,
+            event_count,
+            block_count,
+            duration_ms,
+            file_bytes,
+        });
+    }
+
+    let mut sample_count = 0usize;
+    let mut event_count = 0usize;
+    let mut block_count = 0usize;
+
+    while let Some(hdr) = r.next_block_header()? {
+        match hdr {
+            NextBlockHeader::Sample { payload_len } => {
+                if !r.read_payload(payload_len)? {
+                    break;
+                }
+                let (n, ok) = r.skip_sample_block_dt_only()?;
+                if !ok {
+                    break;
+                }
+                sample_count += n;
+                block_count += 1;
+            }
+            NextBlockHeader::Event { payload_len } => {
+                if !r.read_payload(payload_len)? {
+                    break;
+                }
+                let (cnt, ok) = r.count_event_block()?;
+                event_count += cnt;
+                if !ok {
+                    break;
+                }
+            }
+            NextBlockHeader::Other { payload_len, .. } => {
+                r.skip_payload(payload_len)?;
+            }
+        }
+    }
+
+    Ok(VmonInspectInfo {
+        meta,
+        sample_count,
+        event_count,
+        block_count,
+        duration_ms: r.cur_t_ms().min(u32::MAX as u64) as u32,
+        file_bytes,
+    })
+}
+
+#[allow(dead_code)]
+pub fn read_vmon(path: &Path) -> Result<VmonData, String> {
+    let mut r = VmonStreamReader::open(path).map_err(|e| format!("failed to open {:?}: {e}", path))?;
+    let channel_mask = r.channel_mask();
+    let file_bytes = r.file_bytes();
+    let meta = r.meta().clone();
 
     let mut samples = Vec::new();
     let mut events = Vec::new();
     let mut sample_blocks = 0usize;
     let mut event_blocks = 0usize;
-    let mut cur_t_ms = 0u64;
-    let mut decompressor = zstd::bulk::Decompressor::new()
-        .map_err(|e| format!("failed to init zstd decompressor: {e}"))?;
-    let mut payload = Vec::with_capacity(16 * 1024);
-    let mut col_buf: Vec<u32> = Vec::with_capacity(512);
 
     loop {
-        let mut tag_len = [0u8; 5];
-        match r.read_exact(&mut tag_len) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("read error: {e}")),
-        }
-        let tag = tag_len[0];
-        let payload_len = u32::from_le_bytes(tag_len[1..5].try_into().unwrap()) as usize;
-        payload.resize(payload_len, 0);
-        if r.read_exact(&mut payload).is_err() {
-            // Gracefully ignore truncated final block (crash recovery)
+        let hdr = r
+            .next_block_header()
+            .map_err(|e| format!("read error: {e}"))?;
+        let Some(hdr) = hdr else {
             break;
-        }
-
-        if tag == TAG_SAMPLE_BLOCK && payload.len() >= 8 {
-            let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-            let raw_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-            let Ok(raw) = decompressor.decompress(&payload[8..], raw_len) else {
-                break;
-            };
-            let mut pos = 0usize;
-            if !decode_column_into(&raw, &mut pos, n, &mut col_buf) {
-                break;
-            }
-
-            let base_idx = samples.len();
-            samples.reserve(n);
-            for &dt in &col_buf {
-                cur_t_ms += dt as u64;
-                samples.push(Sample {
-                    t_ms: cur_t_ms,
-                    dt_ms: dt,
-                    ..Default::default()
-                });
-            }
-            let block = &mut samples[base_idx..];
-
-            macro_rules! read_col {
-                ($field:ident) => {
-                    if !decode_column_into(&raw, &mut pos, n, &mut col_buf) {
-                        samples.truncate(base_idx);
-                        break;
-                    }
-                    for (s, &v) in block.iter_mut().zip(col_buf.iter()) {
-                        s.$field = v;
-                    }
-                };
-                ($field:ident as $ty:ty) => {
-                    if !decode_column_into(&raw, &mut pos, n, &mut col_buf) {
-                        samples.truncate(base_idx);
-                        break;
-                    }
-                    for (s, &v) in block.iter_mut().zip(col_buf.iter()) {
-                        s.$field = v as $ty;
-                    }
-                };
-            }
-
-            if channel_mask & CH_GPU != 0 {
-                read_col!(card_used_mb);
-                read_col!(gpu_util_pct as u8);
-                read_col!(mem_util_pct as u8);
-                read_col!(temp_c as u16);
-                read_col!(power_dw as u16);
-                read_col!(gpu_clock_mhz as u16);
-            }
-            if channel_mask & CH_GPU_EXT != 0 {
-                read_col!(throttle_mask);
-                read_col!(pcie_tx_kb);
-                read_col!(pcie_rx_kb);
-            }
-            if channel_mask & CH_VRAM_PROC != 0 {
-                read_col!(adapter_ded_mb);
-                read_col!(target_local_mb);
-                read_col!(target_shared_mb);
-                read_col!(other_local_mb);
-                read_col!(other_shared_mb);
-            }
-            if channel_mask & CH_RAM != 0 {
-                read_col!(sys_ram_avail_mb);
-                read_col!(target_ram_ws_mb);
-                read_col!(target_ram_pm_mb);
-                read_col!(target_handles);
-            }
-            if channel_mask & CH_CPU != 0 {
-                read_col!(target_cpu_dpct as u16);
-            }
-            if channel_mask & CH_FPS != 0 {
-                read_col!(fps_dfps);
-                read_col!(frame_ms_avg_d);
-                read_col!(frame_ms_max_d);
-                read_col!(present_count as u16);
-            }
-
-            sample_blocks += 1;
-        } else if tag == TAG_EVENT_BLOCK && payload.len() >= 4 {
-            let raw_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-            let Ok(raw) = decompressor.decompress(&payload[4..], raw_len) else {
-                break;
-            };
-            if raw.len() < 4 {
-                continue;
-            }
-            let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-            let mut pos = 4usize;
-            for _ in 0..count {
-                if pos + 10 > raw.len() {
+        };
+        match hdr {
+            NextBlockHeader::Sample { payload_len } => {
+                let ok = r
+                    .read_payload(payload_len)
+                    .map_err(|e| format!("read error: {e}"))?;
+                if !ok {
                     break;
                 }
-                let t_ms = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
-                pos += 8;
-                let klen = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
-                pos += 2;
-                if pos + klen + 2 > raw.len() {
+                let decoded = r
+                    .decode_sample_block_append(&mut samples)
+                    .map_err(|e| format!("decode error: {e}"))?;
+                if !decoded {
                     break;
                 }
-                let kind = String::from_utf8_lossy(&raw[pos..pos + klen]).to_string();
-                pos += klen;
-                let dlen = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
-                pos += 2;
-                if pos + dlen > raw.len() {
-                    break;
-                }
-                let data = String::from_utf8_lossy(&raw[pos..pos + dlen]).to_string();
-                pos += dlen;
-                events.push(EventRecord { t_ms, kind, data });
+                sample_blocks += 1;
             }
-            event_blocks += 1;
+            NextBlockHeader::Event { payload_len } => {
+                let ok = r
+                    .read_payload(payload_len)
+                    .map_err(|e| format!("read error: {e}"))?;
+                if !ok {
+                    break;
+                }
+                let decoded = r
+                    .decode_event_block_into(&mut events)
+                    .map_err(|e| format!("decode error: {e}"))?;
+                if !decoded {
+                    break;
+                }
+                event_blocks += 1;
+            }
+            NextBlockHeader::Other { payload_len, .. } => {
+                r.skip_payload(payload_len)
+                    .map_err(|e| format!("seek error: {e}"))?;
+            }
         }
     }
 
@@ -554,5 +1171,93 @@ mod tests {
         assert_eq!(d_nofps.samples[0].card_used_mb, 4200);
         assert_eq!(d_nofps.samples[0].fps_dfps, 0);
         let _ = std::fs::remove_file(&p_nofps);
+    }
+
+    #[test]
+    fn block_index_seek_and_inspect_streaming() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.2.1".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: "2026-12-25 12:00:00.000".to_string(),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game".to_string()),
+            target_pid: Some(7),
+            gpu_name: None,
+            card_total_mb: 8192,
+            luid: None,
+            zstd_level: 3,
+        };
+
+        let p = dir.join("ivmon_test_index_stream.vmon");
+        {
+            let mut w = VmonWriter::create(&p, CH_GPU, &meta, 3).unwrap();
+            let b1: Vec<Sample> = (1..=5)
+                .map(|i| Sample {
+                    t_ms: i * 100,
+                    dt_ms: 100,
+                    card_used_mb: 1000 + i as u32,
+                    ..Default::default()
+                })
+                .collect();
+            let b2: Vec<Sample> = (6..=10)
+                .map(|i| Sample {
+                    t_ms: i * 100,
+                    dt_ms: 100,
+                    card_used_mb: 2000 + i as u32,
+                    ..Default::default()
+                })
+                .collect();
+            w.write_sample_block(&b1).unwrap();
+            w.write_event_block(&[EventRecord {
+                t_ms: 500,
+                kind: "top_others".to_string(),
+                data: "dwm:50MB".to_string(),
+            }])
+            .unwrap();
+            w.write_sample_block(&b2).unwrap();
+            w.finish().unwrap();
+        }
+
+        let info = inspect_vmon_streaming(&p).unwrap();
+        assert_eq!(info.sample_count, 10);
+        assert_eq!(info.event_count, 1);
+        assert_eq!(info.block_count, 2);
+        assert_eq!(info.duration_ms, 1000);
+
+        let mut sr = VmonStreamReader::open(&p).unwrap();
+        assert_eq!(sr.block_index().unwrap().len(), 2);
+        assert!(sr.seek_to_time_ms(750).unwrap());
+        let mut out = Vec::new();
+        match sr.next_block_header().unwrap().unwrap() {
+            NextBlockHeader::Sample { payload_len } => {
+                assert!(sr.read_payload(payload_len).unwrap());
+                assert!(sr.decode_sample_block_into(&mut out).unwrap());
+            }
+            _ => panic!("expected sample block"),
+        }
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0].t_ms, 600);
+        assert_eq!(out[0].card_used_mb, 2006);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn varint_fast_and_multibyte_roundtrip() {
+        let vals = [0u64, 1, 127, 128, 16383, 16384, u32::MAX as u64];
+        let mut buf = Vec::new();
+        for &v in &vals {
+            encode_varint(v, &mut buf);
+        }
+        let mut pos = 0usize;
+        for &v in &vals {
+            assert_eq!(decode_varint(&buf, &mut pos), Some(v));
+        }
+        assert_eq!(pos, buf.len());
     }
 }

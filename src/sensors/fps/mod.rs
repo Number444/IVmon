@@ -40,6 +40,7 @@ pub struct FpsSensor {
     target_pid: Option<u32>,
     paused: bool,
     error_reported: bool,
+    dropped_baseline: u64,
 }
 
 impl FpsSensor {
@@ -59,6 +60,7 @@ impl FpsSensor {
             target_pid: initial_pid,
             paused: start_paused && initial_pid.is_none(),
             error_reported: false,
+            dropped_baseline: 0,
         })
     }
 
@@ -68,13 +70,14 @@ impl FpsSensor {
         if self.target_pid != pid || was_paused {
             self.target_pid = pid;
             self.paused = false;
+            self.session.ctx.ring.clear();
+            if was_paused {
+                self.dropped_baseline = self.session.ctx.ring.dropped_count();
+            }
             self.session
                 .ctx
                 .target_pid
-                .store(pid.unwrap_or(0), Ordering::Relaxed);
-            if was_paused {
-                self.session.ctx.ring.clear_and_reset_dropped();
-            }
+                .store(pid.unwrap_or(0), Ordering::Release);
             self.aggregator.reset_continuity();
         }
     }
@@ -86,8 +89,9 @@ impl FpsSensor {
         self.session
             .ctx
             .target_pid
-            .store(ETW_PID_PAUSED, Ordering::Relaxed);
-        self.session.ctx.ring.clear_and_reset_dropped();
+            .store(ETW_PID_PAUSED, Ordering::Release);
+        self.session.ctx.ring.clear();
+        self.dropped_baseline = self.session.ctx.ring.dropped_count();
         self.aggregator.reset_all();
     }
 
@@ -124,8 +128,39 @@ impl FpsSensor {
     }
 
     /// Build exact session-wide FPS / frametime / 1% Low / hitch summary.
+    #[allow(dead_code)]
     pub fn session_summary(&self) -> Option<FpsSessionSummary> {
-        self.aggregator
-            .build_session_summary(self.session.ctx.ring.dropped_count())
+        let dropped = self
+            .session
+            .ctx
+            .ring
+            .dropped_count()
+            .saturating_sub(self.dropped_baseline);
+        let (events_lost, buffers_lost) = self.session.query_lost_stats();
+        self.aggregator.build_session_summary(dropped).map(|mut s| {
+            s.etw_events_lost = events_lost;
+            s.etw_buffers_lost = buffers_lost;
+            s
+        })
+    }
+
+    /// Stop the ETW session cleanly, drain all trailing buffered events into the aggregator,
+    /// populate ETW lost stats, and return the final session summary.
+    pub fn finish_and_summarize(mut self) -> Option<FpsSessionSummary> {
+        let ctx = self.session.ctx.clone();
+        let (events_lost, buffers_lost) = self.session.stop_and_drain();
+        if !self.paused && !ctx.runtime_failed.load(Ordering::Acquire) {
+            let target_pid = self.target_pid;
+            let agg = &mut self.aggregator;
+            ctx.ring.drain(|ts, pid| {
+                agg.push_event(ts, pid, target_pid);
+            });
+        }
+        let dropped = ctx.ring.dropped_count().saturating_sub(self.dropped_baseline);
+        self.aggregator.build_session_summary(dropped).map(|mut s| {
+            s.etw_events_lost = events_lost;
+            s.etw_buffers_lost = buffers_lost;
+            s
+        })
     }
 }

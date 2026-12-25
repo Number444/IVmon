@@ -23,6 +23,7 @@ pub struct PdhGpuSensor {
     c_shared: isize,
     c_adapter_ded: isize,
     buf_local: Vec<u8>,
+    last_local_count: usize,
     buf_shared: Vec<u8>,
     buf_ded: Vec<u8>,
     pub luid_filter: String,
@@ -31,6 +32,7 @@ pub struct PdhGpuSensor {
     other_scratch: HashMap<u32, u64>,
     pairs_scratch: Vec<(u32, u64)>,
     top_str_scratch: String,
+    last_top_str: String,
 }
 
 const PID_PREFIX_W: [u16; 4] = [b'p' as u16, b'i' as u16, b'd' as u16, b'_' as u16];
@@ -98,10 +100,7 @@ fn wide_extract_pid_and_rest(s: &[u16]) -> Option<(u32, usize)> {
 
 #[inline]
 fn wide_matches_luid_at(s: &[u16], offset: usize, luid: &[u16]) -> bool {
-    if offset + luid.len() <= s.len() && &s[offset..offset + luid.len()] == luid {
-        return true;
-    }
-    wide_contains(&s[offset.min(s.len())..], luid)
+    offset + luid.len() <= s.len() && &s[offset..offset + luid.len()] == luid
 }
 
 fn extract_luid(name: &str) -> Option<&str> {
@@ -154,6 +153,7 @@ impl PdhGpuSensor {
             c_shared,
             c_adapter_ded,
             buf_local: vec![0u8; 24 * 1024],
+            last_local_count: 0,
             buf_shared: vec![0u8; 24 * 1024],
             buf_ded: vec![0u8; 2 * 1024],
             luid_filter: String::new(),
@@ -162,6 +162,7 @@ impl PdhGpuSensor {
             other_scratch: HashMap::with_capacity(64),
             pairs_scratch: Vec::with_capacity(64),
             top_str_scratch: String::with_capacity(96),
+            last_top_str: String::with_capacity(96),
         };
         s.resolve_luid(None);
         Some(s)
@@ -173,10 +174,7 @@ impl PdhGpuSensor {
         self.luid_filter = luid;
     }
 
-    fn fetch_raw_array<'a>(
-        counter: isize,
-        buf: &'a mut Vec<u8>,
-    ) -> &'a [PDH_RAW_COUNTER_ITEM_W] {
+    fn collect_raw_array(counter: isize, buf: &mut Vec<u8>) -> usize {
         let mut size = buf.len() as u32;
         let mut count = 0u32;
         let mut status = unsafe {
@@ -201,13 +199,38 @@ impl PdhGpuSensor {
             };
         }
         if status != 0 || count == 0 {
+            return 0;
+        }
+        count as usize
+    }
+
+    #[inline]
+    fn raw_slice(buf: &[u8], count: usize) -> &[PDH_RAW_COUNTER_ITEM_W] {
+        if count == 0 || buf.len() < count * std::mem::size_of::<PDH_RAW_COUNTER_ITEM_W>() {
             return &[];
         }
-        unsafe {
-            std::slice::from_raw_parts(
-                buf.as_ptr() as *const PDH_RAW_COUNTER_ITEM_W,
-                count as usize,
-            )
+        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PDH_RAW_COUNTER_ITEM_W, count) }
+    }
+
+    fn fetch_raw_array<'a>(
+        counter: isize,
+        buf: &'a mut Vec<u8>,
+    ) -> &'a [PDH_RAW_COUNTER_ITEM_W] {
+        let count = Self::collect_raw_array(counter, buf);
+        Self::raw_slice(buf, count)
+    }
+
+    fn accumulate_pid_local_vram_mb(items: &[PDH_RAW_COUNTER_ITEM_W], out: &mut HashMap<u32, u32>) {
+        for it in items {
+            let val = it.RawValue.FirstValue;
+            if val < 1024 * 1024 {
+                continue;
+            }
+            let w = unsafe { wide_slice_from_ptr(it.szName) };
+            let Some((pid, _)) = wide_extract_pid_and_rest(w) else {
+                continue;
+            };
+            *out.entry(pid).or_insert(0) += (val as u64 >> 20) as u32;
         }
     }
 
@@ -219,7 +242,8 @@ impl PdhGpuSensor {
         }
         // Prefer LUID where target_pid has > 50 MB local VRAM
         if let Some(tpid) = target_pid {
-            let items = Self::fetch_raw_array(self.c_local, &mut self.buf_local);
+            self.last_local_count = Self::collect_raw_array(self.c_local, &mut self.buf_local);
+            let items = Self::raw_slice(&self.buf_local, self.last_local_count);
             let mut best_val = 50 * 1024 * 1024i64;
             let mut best_luid = String::new();
             for it in items {
@@ -262,30 +286,30 @@ impl PdhGpuSensor {
     }
 
     pub fn clear_name_cache(&mut self) {
-        self.proc_name_cache.clear();
+        if self.proc_name_cache.len() > 256 {
+            self.proc_name_cache.clear();
+        }
+    }
+
+    /// Populate `out` directly from the already-collected `buf_local` without re-collecting PDH data.
+    pub fn last_pid_local_vram_mb(&self, out: &mut HashMap<u32, u32>) {
+        out.clear();
+        let items = Self::raw_slice(&self.buf_local, self.last_local_count);
+        Self::accumulate_pid_local_vram_mb(items, out);
     }
 
     /// Snapshot current local VRAM (in MB) across all PIDs on all adapters (used for multi-process selection).
     pub fn snapshot_pid_local_vram_mb(&mut self) -> HashMap<u32, u32> {
-        let mut map: HashMap<u32, u64> = HashMap::new();
+        let mut map: HashMap<u32, u32> = HashMap::new();
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
-                return HashMap::new();
+                return map;
             }
         }
-        let loc_items = Self::fetch_raw_array(self.c_local, &mut self.buf_local);
-        for it in loc_items {
-            let val = it.RawValue.FirstValue;
-            if val < 1024 * 1024 {
-                continue;
-            }
-            let w = unsafe { wide_slice_from_ptr(it.szName) };
-            let Some((pid, _)) = wide_extract_pid_and_rest(w) else {
-                continue;
-            };
-            *map.entry(pid).or_insert(0) += val as u64;
-        }
-        map.into_iter().map(|(k, v)| (k, (v >> 20) as u32)).collect()
+        self.last_local_count = Self::collect_raw_array(self.c_local, &mut self.buf_local);
+        let loc_items = Self::raw_slice(&self.buf_local, self.last_local_count);
+        Self::accumulate_pid_local_vram_mb(loc_items, &mut map);
+        map
     }
 
     pub fn poll(&mut self, target_pid: Option<u32>, compute_top_others: bool) -> PdhSample {
@@ -318,7 +342,8 @@ impl PdhGpuSensor {
         if compute_top_others {
             self.other_scratch.clear();
         }
-        let loc_items = Self::fetch_raw_array(self.c_local, &mut self.buf_local);
+        self.last_local_count = Self::collect_raw_array(self.c_local, &mut self.buf_local);
+        let loc_items = Self::raw_slice(&self.buf_local, self.last_local_count);
         for it in loc_items {
             let val = it.RawValue.FirstValue;
             if val < 512 * 1024 {
@@ -372,10 +397,20 @@ impl PdhGpuSensor {
         out.other_shared_mb = (o_shd >> 20) as u32;
 
         if compute_top_others && !self.other_scratch.is_empty() {
+            if self.proc_name_cache.len() > 256 {
+                self.proc_name_cache.clear();
+            }
             self.pairs_scratch.clear();
             self.pairs_scratch
                 .extend(self.other_scratch.iter().map(|(&k, &v)| (k, v)));
-            self.pairs_scratch.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            if self.pairs_scratch.len() > 3 {
+                self.pairs_scratch
+                    .select_nth_unstable_by(2, |a, b| b.1.cmp(&a.1));
+                self.pairs_scratch[..3]
+                    .sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            } else {
+                self.pairs_scratch.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            }
 
             self.top_str_scratch.clear();
             let take_n = self.pairs_scratch.len().min(3);
@@ -390,7 +425,11 @@ impl PdhGpuSensor {
                     .or_insert_with(|| get_process_name_by_pid(pid).unwrap_or_else(|| format!("pid{pid}")));
                 let _ = write!(self.top_str_scratch, "{}:{}", pname, bytes >> 20);
             }
-            out.top_others = Some(self.top_str_scratch.clone());
+            if self.top_str_scratch != self.last_top_str {
+                self.last_top_str.clear();
+                self.last_top_str.push_str(&self.top_str_scratch);
+                out.top_others = Some(self.top_str_scratch.clone());
+            }
         }
 
         out

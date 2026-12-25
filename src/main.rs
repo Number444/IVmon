@@ -10,27 +10,116 @@ use crate::sensors::log_tail::LogTailer;
 use crate::sensors::nvml::NvmlSensor;
 use crate::sensors::pdh::PdhGpuSensor;
 use crate::sensors::proc::{
-    find_best_pid_by_name, get_logical_cpu_count, get_self_memory_mb, get_sys_ram_avail_mb,
-    trim_working_set, TargetProcessHandle,
+    find_all_pids_by_name, get_logical_cpu_count, get_process_ws_and_creation, get_self_memory_mb,
+    get_sys_ram_avail_mb, select_best_candidate, trim_working_set, PidCandidate,
+    TargetProcessHandle,
 };
 use crate::storage::analyze::{
-    build_summary, format_epoch_ms, write_compact_csv, write_slice_csv, Tolerances,
+    build_summary, build_summary_streaming, write_compact_csv, write_compact_csv_streaming,
+    write_slice_csv_streaming, Tolerances,
 };
+use crate::storage::diff::{build_diff, format_diff_markdown};
 use crate::storage::codec::{
-    encode_samples_columnar, read_vmon, EventRecord, Sample, VmonData, VmonMeta, VmonWriter,
-    CH_ALL, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
+    encode_samples_columnar, inspect_vmon_streaming, EventRecord, Sample, VmonData, VmonMeta,
+    VmonWriter, CH_ALL, CH_CPU, CH_FPS, CH_GPU, CH_GPU_EXT, CH_RAM, CH_VRAM_PROC,
 };
 use crate::timer::HighResTimer;
 use crate::update::{UpdateChecker, UpdateNotice};
-use chrono::Local;
 use clap::Parser;
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufWriter;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{BOOL, FILETIME, SYSTEMTIME};
+use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    RUNNING.store(false, Ordering::SeqCst);
+    1
+}
+
+struct CtrlHandlerGuard;
+impl Drop for CtrlHandlerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+        }
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let mut ft: FILETIME = unsafe { std::mem::zeroed() };
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    ((ticks.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS)) / 10_000) as i64
+}
+
+fn format_local_now(buf: &mut [u8; 23]) -> &str {
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    let y = st.wYear;
+    let mo = st.wMonth;
+    let d = st.wDay;
+    let h = st.wHour;
+    let mi = st.wMinute;
+    let s = st.wSecond;
+    let ms = st.wMilliseconds;
+    buf[0] = b'0' + ((y / 1000) % 10) as u8;
+    buf[1] = b'0' + ((y / 100) % 10) as u8;
+    buf[2] = b'0' + ((y / 10) % 10) as u8;
+    buf[3] = b'0' + (y % 10) as u8;
+    buf[4] = b'-';
+    buf[5] = b'0' + ((mo / 10) % 10) as u8;
+    buf[6] = b'0' + (mo % 10) as u8;
+    buf[7] = b'-';
+    buf[8] = b'0' + ((d / 10) % 10) as u8;
+    buf[9] = b'0' + (d % 10) as u8;
+    buf[10] = b' ';
+    buf[11] = b'0' + ((h / 10) % 10) as u8;
+    buf[12] = b'0' + (h % 10) as u8;
+    buf[13] = b':';
+    buf[14] = b'0' + ((mi / 10) % 10) as u8;
+    buf[15] = b'0' + (mi % 10) as u8;
+    buf[16] = b':';
+    buf[17] = b'0' + ((s / 10) % 10) as u8;
+    buf[18] = b'0' + (s % 10) as u8;
+    buf[19] = b'.';
+    buf[20] = b'0' + ((ms / 100) % 10) as u8;
+    buf[21] = b'0' + ((ms / 10) % 10) as u8;
+    buf[22] = b'0' + (ms % 10) as u8;
+    unsafe { std::str::from_utf8_unchecked(buf) }
+}
+
+fn path_to_wide_z(p: &Path) -> Vec<u16> {
+    p.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn pick_best_pid(cands: &[u32], vram_map: &HashMap<u32, u32>) -> Option<PidCandidate> {
+    let mut pid_cands = Vec::with_capacity(cands.len());
+    for &pid in cands {
+        let (ram_ws_mb, creation_100ns) = get_process_ws_and_creation(pid).unwrap_or((0, 0));
+        let local_vram_mb = vram_map.get(&pid).copied().unwrap_or(0);
+        pid_cands.push(PidCandidate {
+            pid,
+            local_vram_mb,
+            ram_ws_mb,
+            creation_100ns,
+        });
+    }
+    select_best_candidate(&pid_cands)
+}
 
 fn emit_event(json_mode: bool, event: &str, payload: serde_json::Value) {
     if json_mode {
@@ -42,8 +131,9 @@ fn emit_event(json_mode: bool, event: &str, payload: serde_json::Value) {
                 m
             }
         };
+        let mut ts_buf = [0u8; 23];
         obj.insert("event".to_string(), json!(event));
-        obj.insert("ts".to_string(), json!(Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()));
+        obj.insert("ts".to_string(), json!(format_local_now(&mut ts_buf)));
         println!("{}", serde_json::Value::Object(obj));
     } else {
         eprintln!("[ivmon] {event}: {payload}");
@@ -91,7 +181,7 @@ fn cmd_capabilities(checker: &mut UpdateChecker) {
         "default_hz": 10.0,
         "format": "vmon-v1 (columnar delta + zigzag-varint + zstd)"
     });
-    attach_update_field(&mut cap, checker.finish(Duration::from_millis(1500)));
+    attach_update_field(&mut cap, checker.finish(Duration::from_millis(300)));
     println!("{}", serde_json::to_string_pretty(&cap).unwrap());
 }
 
@@ -195,11 +285,11 @@ fn cmd_bench(samples: usize, no_update_check: bool) {
     });
     // Run update check strictly after benchmark metrics are captured so it has 0 impact on measurements
     let mut checker = UpdateChecker::start(no_update_check);
-    attach_update_field(&mut res, checker.finish(Duration::from_millis(1500)));
+    attach_update_field(&mut res, checker.finish(Duration::from_millis(300)));
     println!("{}", serde_json::to_string_pretty(&res).unwrap());
 }
 
-fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), String> {
+fn cmd_record(args: RecordArgs, no_update_check: bool) -> Result<(), String> {
     let mut channel_mask = resolve_channel_mask(args.profile, &args.channels)?;
     if args.no_fps {
         channel_mask &= !CH_FPS;
@@ -209,12 +299,15 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
         tol.apply_overrides(spec)?;
     }
 
-    let interval_ms: u32 = if let Some(ms) = args.interval_ms {
-        ms.clamp(50, 10_000)
+    let (interval_ms, interval_us): (u32, u64) = if let Some(ms) = args.interval_ms {
+        let clamped = ms.clamp(50, 10_000);
+        (clamped, (clamped as u64) * 1000)
     } else {
         let hz = args.hz.clamp(0.5, 20.0);
-        (1000.0 / hz).round() as u32
+        let us = (1_000_000.0 / hz).round() as u64;
+        (((us + 500) / 1000) as u32, us)
     };
+    let interval = Duration::from_micros(interval_us);
     let slow_ms = args.slow_ms.max(interval_ms);
     let zstd_level = args.zstd_level.clamp(1, 19);
     let block_samples = args.block_samples.max(16);
@@ -285,35 +378,42 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
         None
     };
 
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        let r = running.clone();
-        let _ = ctrlc::set_handler(move || {
-            r.store(false, Ordering::SeqCst);
-        });
+    RUNNING.store(true, Ordering::SeqCst);
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
+    let _ctrl_guard = CtrlHandlerGuard;
 
     let vmon_path = with_suffix(&args.out, ".vmon");
     let summary_path = with_suffix(&args.out, ".summary.json");
     let compact_path = with_suffix(&args.out, ".compact.csv");
+    let stop_file_w: Option<Vec<u16>> = args.stop_file.as_deref().map(path_to_wide_z);
 
-    let start_epoch_ms = Local::now().timestamp_millis();
-    let start_ts = format_epoch_ms(start_epoch_ms);
+    let start_epoch_ms = now_epoch_ms();
+    let mut ts_buf = [0u8; 23];
+    let start_ts = format_local_now(&mut ts_buf).to_string();
     let ignore_probe_enabled = !args.no_ignore_probe;
+
+    let timer = HighResTimer::new();
 
     let mut started_payload = json!({
         "target_proc": args.proc,
         "target_pid": args.pid,
         "interval_ms": interval_ms,
         "slow_ms": slow_ms,
+        "high_res_timer": timer.is_high_res(),
         "channels": channel_mask_names(channel_mask),
         "vmon": if args.no_vmon { None } else { Some(vmon_path.to_string_lossy()) },
         "duration_s": args.duration
     });
-    attach_update_field(&mut started_payload, checker.peek_ready());
+    let cached_update = if no_update_check {
+        None
+    } else {
+        UpdateChecker::check_cached_only()
+    };
+    attach_update_field(&mut started_payload, cached_update);
     emit_event(args.json_events, "started", started_payload);
 
-    let timer = HighResTimer::new();
     // Evict cold DLL init pages (nvml.dll / pdh.dll) from physical working set once before entering the 10Hz loop
     trim_working_set();
     let session_start = Instant::now();
@@ -352,19 +452,20 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
     let mut writer: Option<VmonWriter> = None;
     let mut block_buf: Vec<Sample> = Vec::with_capacity(block_samples);
     let mut event_buf: Vec<EventRecord> = Vec::new();
-    let mut in_mem_samples: Vec<Sample> = Vec::new();
-    let mut in_mem_events: Vec<EventRecord> = Vec::new();
+    let mut vram_scratch: HashMap<u32, u32> = HashMap::new();
+    let mut trimmed_after_first_flush = false;
 
     let mut last_top_others = String::new();
     let mut last_handles = 0u32;
     let mut last_flush = Instant::now();
     let mut last_slow = Instant::now() - Duration::from_millis(slow_ms as u64);
+    let mut last_promote_check = Instant::now() - Duration::from_millis(slow_ms as u64);
     let mut last_cache_clear = Instant::now();
     let mut prev_t_ms: Option<u64> = None;
     let mut next_tick = Instant::now();
     let mut stop_reason = "completed";
 
-    while running.load(Ordering::SeqCst) {
+    while RUNNING.load(Ordering::SeqCst) {
         let now = Instant::now();
         if let Some(limit) = max_dur {
             if now.duration_since(session_start) >= limit {
@@ -372,8 +473,8 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                 break;
             }
         }
-        if let Some(ref sf) = args.stop_file {
-            if sf.exists() {
+        if let Some(ref sf_w) = stop_file_w {
+            if unsafe { GetFileAttributesW(sf_w.as_ptr()) } != INVALID_FILE_ATTRIBUTES {
                 stop_reason = "stop_file";
                 break;
             }
@@ -391,17 +492,26 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                         p
                     })
                 } else if let Some(ref pname) = args.proc {
-                    let vram_map = pdh
-                        .as_mut()
-                        .map(|p| p.snapshot_pid_local_vram_mb())
-                        .unwrap_or_default();
-                    find_best_pid_by_name(pname, |pid| vram_map.get(&pid).copied().unwrap_or(0))
-                        .and_then(|cand| {
+                    let cands = find_all_pids_by_name(pname);
+                    if cands.is_empty() {
+                        None
+                    } else if cands.len() == 1 {
+                        TargetProcessHandle::open(cands[0]).map(|h| {
+                            target_handle = Some(h);
+                            cands[0]
+                        })
+                    } else {
+                        let vram_map = pdh
+                            .as_mut()
+                            .map(|p| p.snapshot_pid_local_vram_mb())
+                            .unwrap_or_default();
+                        pick_best_pid(&cands, &vram_map).and_then(|cand| {
                             TargetProcessHandle::open(cand.pid).map(|h| {
                                 target_handle = Some(h);
                                 cand.pid
                             })
                         })
+                    }
                 } else {
                     None
                 };
@@ -436,15 +546,11 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                     luid_retry_until = Some(now + Duration::from_secs(20));
 
                     let t_ms = now.duration_since(rs).as_millis() as u64;
-                    let ev = EventRecord {
+                    event_buf.push(EventRecord {
                         t_ms,
                         kind: "pid".to_string(),
                         data: pid.to_string(),
-                    };
-                    event_buf.push(ev.clone());
-                    if args.no_vmon {
-                        in_mem_events.push(ev);
-                    }
+                    });
                     if let Some(ref mut p) = pdh {
                         if p.resolve_luid(Some(pid)) {
                             meta.luid = Some(p.luid_filter.clone());
@@ -497,9 +603,9 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                                 last_handles = 0;
                                 block_buf.clear();
                                 event_buf.clear();
-                                in_mem_samples.clear();
-                                in_mem_events.clear();
                                 writer = None;
+                                trimmed_after_first_flush = false;
+                                last_promote_check = now - Duration::from_millis(slow_ms as u64);
                                 if let Some(ref mut f) = fps_sensor {
                                     f.pause_and_reset_session();
                                 }
@@ -511,7 +617,7 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                     }
                     // Sleep 500ms while waiting for target process to avoid snapshot churn
                     let wait_ms = interval_ms.max(500) as u64;
-                    timer.sleep_us((wait_ms * 1000) as i64);
+                    timer.sleep_until(Instant::now() + Duration::from_millis(wait_ms));
                     next_tick = Instant::now();
                     continue;
                 }
@@ -523,8 +629,9 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
 
         // Lazy-open .vmon writer once we have real target/LUID info
         if !args.no_vmon && writer.is_none() {
-            meta.start_epoch_ms = Local::now().timestamp_millis();
-            meta.start_ts = format_epoch_ms(meta.start_epoch_ms);
+            meta.start_epoch_ms = now_epoch_ms();
+            let mut ts_buf = [0u8; 23];
+            meta.start_ts = format_local_now(&mut ts_buf).to_string();
             writer = Some(
                 VmonWriter::create(&vmon_path, channel_mask, &meta, zstd_level)
                     .map_err(|e| format!("failed to create {:?}: {e}", vmon_path))?,
@@ -537,57 +644,65 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
         }
 
         // Slow-tick: auto-promote from a 0-VRAM stub/wrapper parent to the real same-name GPU child
-        if is_slow_tick && args.pid.is_none() && last_target_local_mb < 100 {
+        // Backoff from slow_ms during the first 60s to 15s thereafter to avoid low-VRAM probe churn.
+        let promote_interval_ms = if now.duration_since(rs).as_secs() < 60 {
+            slow_ms as u64
+        } else {
+            15_000
+        };
+        if is_slow_tick
+            && args.pid.is_none()
+            && last_target_local_mb < 100
+            && now.duration_since(last_promote_check).as_millis() as u64 >= promote_interval_ms
+        {
+            last_promote_check = now;
             if let (Some(ref pname), Some(ref th)) = (&args.proc, &target_handle) {
                 let cur_pid = th.pid;
-                let vram_map = pdh
-                    .as_mut()
-                    .map(|p| p.snapshot_pid_local_vram_mb())
-                    .unwrap_or_default();
-                if let Some(best) =
-                    find_best_pid_by_name(pname, |pid| vram_map.get(&pid).copied().unwrap_or(0))
-                {
-                    let vram_promote = best.local_vram_mb >= 100;
-                    let ram_promote = best.local_vram_mb >= last_target_local_mb
-                        && best.ram_ws_mb >= 256
-                        && best.ram_ws_mb >= last_target_ram_ws_mb.saturating_mul(3);
-                    if best.pid != cur_pid && (vram_promote || ram_promote) {
-                        if let Some(new_handle) = TargetProcessHandle::open(best.pid) {
-                            let new_pid = new_handle.pid;
-                            target_handle = Some(new_handle);
-                            last_pid = Some(new_pid);
-                            meta.target_pid = Some(new_pid);
-                            luid_resolved_for_target = false;
-                            luid_retry_until = Some(now + Duration::from_secs(20));
-                            emit_event(
-                                args.json_events,
-                                "target_rebound",
-                                json!({
-                                    "old_pid": cur_pid,
-                                    "new_pid": new_pid,
-                                    "proc": pname,
-                                    "reason": if vram_promote { "vram_promote" } else { "ram_promote" },
-                                    "new_local_mb": best.local_vram_mb,
-                                    "new_ram_ws_mb": best.ram_ws_mb
-                                }),
-                            );
-                            let ev = EventRecord {
-                                t_ms: now.duration_since(rs).as_millis() as u64,
-                                kind: "pid".to_string(),
-                                data: new_pid.to_string(),
-                            };
-                            event_buf.push(ev.clone());
-                            if args.no_vmon {
-                                in_mem_events.push(ev);
-                            }
-                            if let Some(ref mut p) = pdh {
-                                if p.resolve_luid(Some(new_pid)) {
-                                    meta.luid = Some(p.luid_filter.clone());
-                                    luid_resolved_for_target = true;
+                let cands = find_all_pids_by_name(pname);
+                if !cands.is_empty() && !(cands.len() == 1 && cands[0] == cur_pid) {
+                    vram_scratch.clear();
+                    if let Some(ref p) = pdh {
+                        p.last_pid_local_vram_mb(&mut vram_scratch);
+                    }
+                    if let Some(best) = pick_best_pid(&cands, &vram_scratch) {
+                        let vram_promote = best.local_vram_mb >= 100;
+                        let ram_promote = best.local_vram_mb >= last_target_local_mb
+                            && best.ram_ws_mb >= 256
+                            && best.ram_ws_mb >= last_target_ram_ws_mb.saturating_mul(3);
+                        if best.pid != cur_pid && (vram_promote || ram_promote) {
+                            if let Some(new_handle) = TargetProcessHandle::open(best.pid) {
+                                let new_pid = new_handle.pid;
+                                target_handle = Some(new_handle);
+                                last_pid = Some(new_pid);
+                                meta.target_pid = Some(new_pid);
+                                luid_resolved_for_target = false;
+                                luid_retry_until = Some(now + Duration::from_secs(20));
+                                emit_event(
+                                    args.json_events,
+                                    "target_rebound",
+                                    json!({
+                                        "old_pid": cur_pid,
+                                        "new_pid": new_pid,
+                                        "proc": pname,
+                                        "reason": if vram_promote { "vram_promote" } else { "ram_promote" },
+                                        "new_local_mb": best.local_vram_mb,
+                                        "new_ram_ws_mb": best.ram_ws_mb
+                                    }),
+                                );
+                                event_buf.push(EventRecord {
+                                    t_ms: now.duration_since(rs).as_millis() as u64,
+                                    kind: "pid".to_string(),
+                                    data: new_pid.to_string(),
+                                });
+                                if let Some(ref mut p) = pdh {
+                                    if p.resolve_luid(Some(new_pid)) {
+                                        meta.luid = Some(p.luid_filter.clone());
+                                        luid_resolved_for_target = true;
+                                    }
                                 }
-                            }
-                            if let Some(ref mut f) = fps_sensor {
-                                f.set_target_pid(Some(new_pid));
+                                if let Some(ref mut f) = fps_sensor {
+                                    f.set_target_pid(Some(new_pid));
+                                }
                             }
                         }
                     }
@@ -657,15 +772,11 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
             if let Some(top) = ps.top_others {
                 if top != last_top_others {
                     last_top_others = top.clone();
-                    let ev = EventRecord {
+                    event_buf.push(EventRecord {
                         t_ms,
                         kind: "top_others".to_string(),
                         data: top,
-                    };
-                    event_buf.push(ev.clone());
-                    if args.no_vmon {
-                        in_mem_events.push(ev);
-                    }
+                    });
                 }
             }
         }
@@ -706,15 +817,11 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                         "fallback": "continuing other channels without pausing"
                     }),
                 );
-                let ev = EventRecord {
+                event_buf.push(EventRecord {
                     t_ms,
                     kind: "fps_error".to_string(),
                     data: err,
-                };
-                event_buf.push(ev.clone());
-                if args.no_vmon {
-                    in_mem_events.push(ev);
-                }
+                });
                 drop_fps = true;
             } else {
                 let fs = f.poll();
@@ -723,15 +830,11 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                 sample.frame_ms_max_d = fs.frame_ms_max_d;
                 sample.present_count = fs.present_count.min(u16::MAX as u32) as u16;
                 if fs.frame_ms_max_d >= 1000 {
-                    let ev = EventRecord {
+                    event_buf.push(EventRecord {
                         t_ms,
                         kind: "fps_hitch".to_string(),
                         data: format!("{:.1}ms", fs.frame_ms_max_d as f64 / 10.0),
-                    };
-                    event_buf.push(ev.clone());
-                    if args.no_vmon {
-                        in_mem_events.push(ev);
-                    }
+                    });
                 }
             }
         }
@@ -743,23 +846,16 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
         if is_slow_tick {
             if let Some(ref mut tailer) = log_tailer {
                 for (tag, line) in tailer.poll() {
-                    let ev = EventRecord {
+                    event_buf.push(EventRecord {
                         t_ms,
                         kind: tag,
                         data: line,
-                    };
-                    event_buf.push(ev.clone());
-                    if args.no_vmon {
-                        in_mem_events.push(ev);
-                    }
+                    });
                 }
             }
         }
 
         block_buf.push(sample);
-        if args.no_vmon {
-            in_mem_samples.push(sample);
-        }
         total_samples_seen += 1;
 
         // Periodic block flush for crash-safety
@@ -775,40 +871,39 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
                         .map_err(|e| format!("write event block failed: {e}"))?;
                     event_buf.clear();
                 }
+                if !trimmed_after_first_flush {
+                    trim_working_set();
+                    trimmed_after_first_flush = true;
+                }
                 last_flush = now;
             }
         }
 
         // Drift-free high-res pacing
-        next_tick += Duration::from_millis(interval_ms as u64);
-        let rem = next_tick.saturating_duration_since(Instant::now());
-        if rem.as_micros() > 500 {
-            timer.sleep_us(rem.as_micros() as i64);
-        } else {
-            next_tick = Instant::now();
+        next_tick += interval;
+        let now_after = Instant::now();
+        if now_after > next_tick + interval {
+            next_tick = now_after;
+        } else if next_tick > now_after {
+            timer.sleep_until(next_tick);
         }
     }
 
     // Persist exact session-wide FPS histogram summary and stop ETW session cleanly
     if let Some(f) = fps_sensor.take() {
-        if let Some(fps_sum) = f.session_summary() {
+        if let Some(fps_sum) = f.finish_and_summarize() {
             if let Ok(json_str) = serde_json::to_string(&fps_sum) {
-                let ev = EventRecord {
+                event_buf.push(EventRecord {
                     t_ms: prev_t_ms.unwrap_or(0),
                     kind: "fps_session".to_string(),
                     data: json_str,
-                };
-                event_buf.push(ev.clone());
-                if args.no_vmon {
-                    in_mem_events.push(ev);
-                }
+                });
             }
         }
-        drop(f);
     }
 
-    // Final flush
-    if let Some(ref mut w) = writer {
+    // Final flush + write block index
+    if let Some(mut w) = writer.take() {
         if !block_buf.is_empty() {
             let _ = w.write_sample_block(&block_buf);
             block_buf.clear();
@@ -817,53 +912,102 @@ fn cmd_record(args: RecordArgs, checker: &mut UpdateChecker) -> Result<(), Strin
             let _ = w.write_event_block(&event_buf);
             event_buf.clear();
         }
-        let _ = w.flush();
+        let _ = w.finish();
     }
-    drop(writer);
 
-    // Build data for post-processing
-    let vmon_data_opt = if !args.no_vmon && vmon_path.exists() {
-        read_vmon(&vmon_path).ok()
-    } else if !in_mem_samples.is_empty() {
-        Some(VmonData {
-            channel_mask,
-            meta,
-            samples: in_mem_samples,
-            events: in_mem_events,
-            sample_blocks: 0,
-            event_blocks: 0,
-            file_bytes: 0,
-        })
-    } else {
-        None
-    };
+    let (ws_mb, pm_mb) = get_self_memory_mb();
+    // Defer network update check until recording completes so WinHTTP/Schannel DLLs never enter the recording working set
+    let mut checker = UpdateChecker::start(no_update_check);
 
-    let update_notice = checker.finish(Duration::from_millis(300));
+    let has_vmon = !args.no_vmon && vmon_path.exists();
+    let need_summary = !args.no_summary && total_samples_seen > 0;
+    let need_compact = !args.no_compact && total_samples_seen > 0;
+    let need_post = need_summary || need_compact;
 
+    let mut vmon_bytes = 0u64;
     let mut compact_stats = None;
     let mut summary_out = None;
+    let update_notice;
 
-    if let Some(ref data) = vmon_data_opt {
-        if !args.no_compact && !data.samples.is_empty() {
-            compact_stats = Some(write_compact_csv(data, &tol, args.debounce, &compact_path)?);
+    if !need_post {
+        if has_vmon {
+            vmon_bytes = std::fs::metadata(&vmon_path)
+                .map_err(|e| format!("failed to stat {:?}: {e}", vmon_path))?
+                .len();
         }
-        if !args.no_summary && !data.samples.is_empty() {
-            let mut rep = build_summary(data, None, None, compact_stats.clone());
+        update_notice = checker.finish(Duration::from_millis(300));
+    } else if has_vmon {
+        // Streaming compact & summary directly from .vmon without full decompression into RAM
+        if need_compact {
+            compact_stats = Some(
+                write_compact_csv_streaming(&vmon_path, &compact_path, &tol, args.debounce)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if need_summary {
+            let mut rep = build_summary_streaming(&vmon_path, None, None, compact_stats.clone())
+                .map_err(|e| e.to_string())?;
+            update_notice = checker.finish(Duration::from_millis(300));
             rep.update_available = update_notice.clone();
+            vmon_bytes = rep.vmon_bytes;
             let json_str = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
             std::fs::write(&summary_path, json_str)
                 .map_err(|e| format!("failed to write {:?}: {e}", summary_path))?;
             summary_out = Some(rep);
+        } else {
+            vmon_bytes = std::fs::metadata(&vmon_path)
+                .map_err(|e| format!("failed to stat {:?}: {e}", vmon_path))?
+                .len();
+            update_notice = checker.finish(Duration::from_millis(300));
+        }
+    } else {
+        // --no-vmon in-memory mode
+        let vmon_data_opt = if !block_buf.is_empty() {
+            Some(VmonData {
+                channel_mask,
+                meta,
+                samples: block_buf,
+                events: event_buf,
+                sample_blocks: 0,
+                event_blocks: 0,
+                file_bytes: 0,
+            })
+        } else {
+            None
+        };
+
+        update_notice = checker.finish(Duration::from_millis(300));
+
+        if let Some(ref data) = vmon_data_opt {
+            vmon_bytes = data.file_bytes;
+            if need_compact && !data.samples.is_empty() {
+                compact_stats = Some(write_compact_csv(data, &tol, args.debounce, &compact_path)?);
+            }
+            if need_summary && !data.samples.is_empty() {
+                let mut rep = build_summary(data, None, None, compact_stats.clone());
+                rep.update_available = update_notice.clone();
+                let json_str = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
+                std::fs::write(&summary_path, json_str)
+                    .map_err(|e| format!("failed to write {:?}: {e}", summary_path))?;
+                summary_out = Some(rep);
+            }
         }
     }
 
-    let (ws_mb, pm_mb) = get_self_memory_mb();
+    let bytes_per_sample = if let Some(ref s) = summary_out {
+        s.bytes_per_sample
+    } else if vmon_bytes > 0 && total_samples_seen > 0 {
+        (vmon_bytes as f64 / total_samples_seen as f64 * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
     let mut done_payload = json!({
         "reason": stop_reason,
         "samples": total_samples_seen,
-        "vmon": if !args.no_vmon && vmon_path.exists() { Some(vmon_path.to_string_lossy()) } else { None },
-        "vmon_bytes": vmon_data_opt.as_ref().map(|d| d.file_bytes).unwrap_or(0),
-        "bytes_per_sample": summary_out.as_ref().map(|s| s.bytes_per_sample).unwrap_or(0.0),
+        "vmon": if has_vmon { Some(vmon_path.to_string_lossy()) } else { None },
+        "vmon_bytes": vmon_bytes,
+        "bytes_per_sample": bytes_per_sample,
         "summary": if !args.no_summary && summary_path.exists() { Some(summary_path.to_string_lossy()) } else { None },
         "compact": if !args.no_compact && compact_path.exists() { Some(compact_path.to_string_lossy()) } else { None },
         "compact_segments": compact_stats.as_ref().map(|c| c.compact_segments),
@@ -895,93 +1039,137 @@ fn main() {
             cmd_bench(samples, no_update_check);
             Ok(())
         }
-        Commands::Record(args) => {
-            let mut checker = UpdateChecker::start(no_update_check);
-            cmd_record(args, &mut checker)
-        }
+        Commands::Record(args) => cmd_record(args, no_update_check),
         Commands::Summary(args) => {
             let mut checker = UpdateChecker::start(no_update_check);
-            read_vmon(&args.file).and_then(|data| {
-                let mut rep = build_summary(&data, args.from, args.to, None);
-                rep.update_available = checker.finish(Duration::from_millis(1500));
-                let txt = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
-                if let Some(out) = args.out {
-                    std::fs::write(&out, txt).map_err(|e| e.to_string())
-                } else {
-                    println!("{txt}");
-                    Ok(())
-                }
-            })
+            build_summary_streaming(&args.file, args.from, args.to, None)
+                .map_err(|e| e.to_string())
+                .and_then(|mut rep| {
+                    rep.update_available = checker.finish(Duration::from_millis(300));
+                    let txt = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
+                    if let Some(out) = args.out {
+                        std::fs::write(&out, txt).map_err(|e| e.to_string())
+                    } else {
+                        println!("{txt}");
+                        Ok(())
+                    }
+                })
         }
-        Commands::Compact(args) => {
+        Commands::Diff {
+            a,
+            b,
+            markdown,
+            from_s,
+            to_s,
+            out,
+        } => (|| -> Result<(), String> {
             let mut checker = UpdateChecker::start(no_update_check);
-            read_vmon(&args.file).and_then(|data| {
-                let mut tol = Tolerances::default();
-                if let Some(ref spec) = args.tol {
-                    tol.apply_overrides(spec)?;
+            let sum_a = build_summary_streaming(&a, from_s, to_s, None)
+                .map_err(|e| format!("failed to read {:?}: {e}", a))?;
+            let sum_b = build_summary_streaming(&b, from_s, to_s, None)
+                .map_err(|e| format!("failed to read {:?}: {e}", b))?;
+            let mut label_a = a
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| a.to_string_lossy().into_owned());
+            let mut label_b = b
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| b.to_string_lossy().into_owned());
+            if label_a == label_b && a != b {
+                label_a = a.to_string_lossy().into_owned();
+                label_b = b.to_string_lossy().into_owned();
+            }
+            let diff = build_diff(&sum_a, &sum_b, &label_a, &label_b);
+            let txt = if markdown {
+                if let Some(n) = checker.finish(Duration::from_millis(300)) {
+                    eprintln!("[ivmon] UPDATE AVAILABLE: {}", n.message);
                 }
-                let out = args
-                    .out
-                    .unwrap_or_else(|| args.file.with_extension("compact.csv"));
-                let stats = write_compact_csv(&data, &tol, args.debounce, &out)?;
-                let mut payload = json!({
-                    "compact_csv": out.to_string_lossy(),
-                    "stats": stats
-                });
-                attach_update_field(&mut payload, checker.finish(Duration::from_millis(1500)));
-                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                format_diff_markdown(&diff)
+            } else {
+                let mut val = serde_json::to_value(&diff).map_err(|e| e.to_string())?;
+                attach_update_field(&mut val, checker.finish(Duration::from_millis(300)));
+                serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+            };
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, txt).map_err(|e| e.to_string())
+            } else {
+                println!("{txt}");
                 Ok(())
-            })
-        }
+            }
+        })(),
+        Commands::Compact(args) => (|| -> Result<(), String> {
+            let mut checker = UpdateChecker::start(no_update_check);
+            let mut tol = Tolerances::default();
+            if let Some(ref spec) = args.tol {
+                tol.apply_overrides(spec)?;
+            }
+            let out = args
+                .out
+                .unwrap_or_else(|| args.file.with_extension("compact.csv"));
+            let stats = write_compact_csv_streaming(&args.file, &out, &tol, args.debounce)
+                .map_err(|e| e.to_string())?;
+            let mut payload = json!({
+                "compact_csv": out.to_string_lossy(),
+                "stats": stats
+            });
+            attach_update_field(&mut payload, checker.finish(Duration::from_millis(300)));
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            Ok(())
+        })(),
         Commands::Slice(args) => {
             let mut checker = UpdateChecker::start(no_update_check);
-            let r = read_vmon(&args.file).and_then(|data| {
-                if let Some(out_path) = args.out {
-                    let f = File::create(&out_path).map_err(|e| e.to_string())?;
-                    let n = write_slice_csv(&data, args.from, args.to, BufWriter::new(f))?;
-                    eprintln!("[ivmon] exported {n} rows to {}", out_path.display());
-                    Ok(())
-                } else {
-                    let stdout = std::io::stdout();
-                    let handle = stdout.lock();
-                    write_slice_csv(&data, args.from, args.to, BufWriter::new(handle))?;
-                    Ok(())
-                }
-            });
-            if let Some(n) = checker.finish(Duration::from_millis(1500)) {
+            let r = if let Some(out_path) = args.out {
+                File::create(&out_path)
+                    .and_then(|f| {
+                        let mut w = BufWriter::with_capacity(64 * 1024, f);
+                        let n = write_slice_csv_streaming(&args.file, &mut w, args.from, args.to)?;
+                        w.flush()?;
+                        Ok(n)
+                    })
+                    .map(|n| {
+                        eprintln!("[ivmon] exported {n} rows to {}", out_path.display());
+                    })
+                    .map_err(|e| e.to_string())
+            } else {
+                let stdout = std::io::stdout();
+                let handle = stdout.lock();
+                let mut w = BufWriter::with_capacity(64 * 1024, handle);
+                write_slice_csv_streaming(&args.file, &mut w, args.from, args.to)
+                    .and_then(|_| w.flush())
+                    .map_err(|e| e.to_string())
+            };
+            if let Some(n) = checker.finish(Duration::from_millis(300)) {
                 eprintln!("[ivmon] UPDATE AVAILABLE: {}", n.message);
             }
             r
         }
         Commands::Inspect { file } => {
             let mut checker = UpdateChecker::start(no_update_check);
-            read_vmon(&file).map(|data| {
-                let bps = if data.samples.is_empty() {
-                    0.0
-                } else {
-                    (data.file_bytes as f64 / data.samples.len() as f64 * 100.0).round() / 100.0
-                };
-                let dur_s = data
-                    .samples
-                    .last()
-                    .map(|s| s.t_ms as f64 / 1000.0)
-                    .unwrap_or(0.0);
-                let mut info = json!({
-                    "file": file.to_string_lossy(),
-                    "file_bytes": data.file_bytes,
-                    "samples": data.samples.len(),
-                    "duration_s": (dur_s * 10.0).round() / 10.0,
-                    "bytes_per_sample": bps,
-                    "sample_blocks": data.sample_blocks,
-                    "event_blocks": data.event_blocks,
-                    "events_total": data.events.len(),
-                    "channels": channel_mask_names(data.channel_mask),
-                    "meta": data.meta,
-                    "recent_events": data.events.iter().rev().take(10).collect::<Vec<_>>()
-                });
-                attach_update_field(&mut info, checker.finish(Duration::from_millis(1500)));
-                println!("{}", serde_json::to_string_pretty(&info).unwrap());
-            })
+            inspect_vmon_streaming(&file)
+                .map_err(|e| e.to_string())
+                .map(|d| {
+                    let bps = if d.sample_count == 0 {
+                        0.0
+                    } else {
+                        (d.file_bytes as f64 / d.sample_count as f64 * 100.0).round() / 100.0
+                    };
+                    let dur_s = d.duration_ms as f64 / 1000.0;
+                    let mut info = json!({
+                        "file": file.to_string_lossy(),
+                        "file_bytes": d.file_bytes,
+                        "samples": d.sample_count,
+                        "duration_s": (dur_s * 10.0).round() / 10.0,
+                        "bytes_per_sample": bps,
+                        "blocks": d.block_count,
+                        "events_total": d.event_count,
+                        "meta": d.meta
+                    });
+                    attach_update_field(&mut info, checker.finish(Duration::from_millis(300)));
+                    println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                })
         }
     };
 

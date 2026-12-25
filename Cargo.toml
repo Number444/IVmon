@@ -1,6 +1,6 @@
 [package]
 name = "ivmon"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Ultra-lightweight, high-frequency Windows hardware & process telemetry black-box for AI Agents"
@@ -11,11 +11,9 @@ name = "ivmon"
 path = "src/main.rs"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-ctrlc = "3"
 libloading = "0.8"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+regex-lite = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zstd = { version = "0.13", default-features = false }
@@ -27,6 +25,7 @@ features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Performance",
@@ -37,8 +36,14 @@ features = [
 ]
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.ivmon]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3

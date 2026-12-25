@@ -25,6 +25,33 @@ const GITHUB_RELEASE_PREFIX: &str = "https://github.com/Number444/IVmon/releases
 const GITHUB_DOWNLOAD_URL: &str =
     "https://github.com/Number444/IVmon/releases/latest/download/ivmon.exe";
 
+const fn const_wide_len(s: &str) -> usize {
+    s.len() + 1
+}
+
+const fn ascii_to_wide<const N: usize>(s: &str) -> [u16; N] {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() + 1 == N);
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i] < 128);
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out[bytes.len()] = 0;
+    out
+}
+
+const USER_AGENT: &str = concat!("IVmon/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT_W: [u16; const_wide_len(USER_AGENT)] = ascii_to_wide(USER_AGENT);
+const CNB_HOST_W: [u16; const_wide_len(CNB_HOST)] = ascii_to_wide(CNB_HOST);
+const CNB_LATEST_PATH_W: [u16; const_wide_len(CNB_LATEST_PATH)] = ascii_to_wide(CNB_LATEST_PATH);
+const GITHUB_HOST_W: [u16; const_wide_len(GITHUB_HOST)] = ascii_to_wide(GITHUB_HOST);
+const GITHUB_LATEST_PATH_W: [u16; const_wide_len(GITHUB_LATEST_PATH)] =
+    ascii_to_wide(GITHUB_LATEST_PATH);
+const HEAD_W: [u16; const_wide_len("HEAD")] = ascii_to_wide("HEAD");
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateNotice {
     pub current: String,
@@ -50,6 +77,26 @@ pub struct UpdateChecker {
 }
 
 impl UpdateChecker {
+    /// Read local update cache only without spawning WinHTTP/TLS threads.
+    pub fn check_cached_only() -> Option<UpdateNotice> {
+        if env_disabled() {
+            return None;
+        }
+        let current = env!("CARGO_PKG_VERSION");
+        let now_s = epoch_secs();
+        let cache = read_cache()?;
+        let ttl = if cache.ok {
+            CACHE_TTL_OK_SECS
+        } else {
+            CACHE_TTL_ERR_SECS
+        };
+        if now_s.saturating_sub(cache.checked_at_s) < ttl {
+            build_notice_from_cache(current, &cache)
+        } else {
+            None
+        }
+    }
+
     /// Start non-blocking update check (uses 6h local TTL cache; spawns tiny WinHTTP HEAD thread only on cache miss).
     pub fn start(disabled: bool) -> Self {
         if disabled || env_disabled() {
@@ -111,6 +158,7 @@ impl UpdateChecker {
     }
 
     /// Non-blocking check (never waits; returns immediately if cache or background thread already finished).
+    #[allow(dead_code)]
     pub fn peek_ready(&mut self) -> Option<UpdateNotice> {
         if !self.resolved {
             if let Some(ref rx) = self.rx {
@@ -243,7 +291,7 @@ pub(crate) fn extract_version_from_location(loc: &str) -> Option<String> {
 
 fn fetch_latest_release() -> Option<(String, String, String)> {
     // 1. Primary: CNB (direct & fast in China, zero auth needed via HEAD 307 Location header)
-    if let Some(loc) = winhttp_head_location(CNB_HOST, CNB_LATEST_PATH) {
+    if let Some(loc) = winhttp_head_location(&CNB_HOST_W, &CNB_LATEST_PATH_W) {
         if let Some(ver) = extract_version_from_location(&loc) {
             return Some((
                 ver.clone(),
@@ -253,7 +301,7 @@ fn fetch_latest_release() -> Option<(String, String, String)> {
         }
     }
     // 2. Fallback: GitHub mirror
-    if let Some(loc) = winhttp_head_location(GITHUB_HOST, GITHUB_LATEST_PATH) {
+    if let Some(loc) = winhttp_head_location(&GITHUB_HOST_W, &GITHUB_LATEST_PATH_W) {
         if let Some(ver) = extract_version_from_location(&loc) {
             return Some((
                 ver.clone(),
@@ -263,10 +311,6 @@ fn fetch_latest_release() -> Option<(String, String, String)> {
         }
     }
     None
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 struct WinHttpGuard(*mut core::ffi::c_void);
@@ -280,15 +324,10 @@ impl Drop for WinHttpGuard {
     }
 }
 
-fn winhttp_head_location(host: &str, path: &str) -> Option<String> {
-    let ua = to_wide(&format!("IVmon/{}", env!("CARGO_PKG_VERSION")));
-    let host_w = to_wide(host);
-    let path_w = to_wide(path);
-    let method_w = to_wide("HEAD");
-
+fn winhttp_head_location(host_w: &[u16], path_w: &[u16]) -> Option<String> {
     unsafe {
         let mut h_session = WinHttpOpen(
-            ua.as_ptr(),
+            USER_AGENT_W.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             std::ptr::null(),
             std::ptr::null(),
@@ -296,7 +335,7 @@ fn winhttp_head_location(host: &str, path: &str) -> Option<String> {
         );
         if h_session.is_null() {
             h_session = WinHttpOpen(
-                ua.as_ptr(),
+                USER_AGENT_W.as_ptr(),
                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 std::ptr::null(),
                 std::ptr::null(),
@@ -319,7 +358,7 @@ fn winhttp_head_location(host: &str, path: &str) -> Option<String> {
 
         let h_req = WinHttpOpenRequest(
             h_connect,
-            method_w.as_ptr(),
+            HEAD_W.as_ptr(),
             path_w.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
