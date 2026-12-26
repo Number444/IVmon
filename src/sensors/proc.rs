@@ -1,7 +1,8 @@
 use std::mem::{size_of, zeroed};
+use std::sync::OnceLock;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -14,7 +15,8 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -27,11 +29,12 @@ pub struct ProcSample {
 }
 
 pub fn get_logical_cpu_count() -> u32 {
-    unsafe {
+    static CPU_COUNT: OnceLock<u32> = OnceLock::new();
+    *CPU_COUNT.get_or_init(|| unsafe {
         let mut info: SYSTEM_INFO = zeroed();
         GetSystemInfo(&mut info);
         info.dwNumberOfProcessors.max(1)
-    }
+    })
 }
 
 pub fn get_sys_ram_avail_mb() -> u32 {
@@ -90,11 +93,42 @@ fn strip_exe_suffix_u16(s: &[u16]) -> &[u16] {
 }
 
 #[inline]
-fn u16_eq_ascii_ci(w: &[u16], ascii_lower: &[u8]) -> bool {
-    w.len() == ascii_lower.len()
-        && w.iter()
-            .zip(ascii_lower.iter())
-            .all(|(&c, &b)| c < 128 && (c as u8).to_ascii_lowercase() == b)
+fn strip_exe_suffix_str(s: &str) -> &str {
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn u16_eq_ascii_ci(w: &[u16], ascii_bytes: &[u8]) -> bool {
+    w.len() == ascii_bytes.len()
+        && w.iter().zip(ascii_bytes.iter()).all(|(&c, &b)| {
+            c < 128 && (c as u8).to_ascii_lowercase() == b.to_ascii_lowercase()
+        })
+}
+
+fn proc_name_matches_u16(entry_name: &[u16], want_stem: &str) -> bool {
+    let mut base = entry_name;
+    if let Some(pos) = base.iter().rposition(|&c| c == b'\\' as u16) {
+        base = &base[pos + 1..];
+    }
+    base = strip_exe_suffix_u16(base);
+    if want_stem.is_ascii() {
+        return u16_eq_ascii_ci(base, want_stem.as_bytes());
+    }
+    let mut a = char::decode_utf16(base.iter().copied())
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .flat_map(|c| c.to_lowercase());
+    let mut b = want_stem.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (a.next(), b.next()) {
+            (Some(ca), Some(cb)) if ca == cb => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 struct HandleGuard(HANDLE);
@@ -115,10 +149,10 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
         if h.is_null() {
             return None;
         }
-        let mut buf = [0u16; 260];
+        let _guard = HandleGuard(h);
+        let mut buf = [0u16; 512];
         let mut size = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
-        CloseHandle(h);
         if ok == 0 || size == 0 {
             return None;
         }
@@ -133,24 +167,76 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
     }
 }
 
-/// Helper to check whether an already-opened process handle is still alive (not a zombie/exiting PID).
 #[inline]
-unsafe fn handle_is_alive(h: HANDLE) -> bool {
+unsafe fn open_process_query(pid: u32) -> Option<(HANDLE, bool)> {
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+    if !h.is_null() {
+        return Some((h, true));
+    }
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if !h.is_null() {
+        return Some((h, false));
+    }
+    None
+}
+
+/// Helper to check whether an already-opened process handle is still alive (not a zombie/exiting PID).
+/// Uses `WaitForSingleObject` when `SYNCHRONIZE` is granted (immune to exit code 259 == `STILL_ACTIVE`),
+/// falling back to `GetExitCodeProcess` + `GetProcessTimes` exit timestamp check.
+#[inline]
+unsafe fn handle_is_alive(h: HANDLE, has_sync: bool) -> bool {
+    if has_sync {
+        return WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    }
     let mut code = 0u32;
-    GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32
+    if GetExitCodeProcess(h, &mut code) == 0 || code != STILL_ACTIVE as u32 {
+        return false;
+    }
+    let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+        zeroed();
+    if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+        return exit.dwLowDateTime == 0 && exit.dwHighDateTime == 0;
+    }
+    true
+}
+
+/// Verify handle is alive and return `Some(creation_time_100ns)` in a single `GetProcessTimes` query.
+#[inline]
+unsafe fn check_alive_and_creation(h: HANDLE, has_sync: bool) -> Option<u64> {
+    if has_sync {
+        if WaitForSingleObject(h, 0) != WAIT_TIMEOUT {
+            return None;
+        }
+        let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+            zeroed();
+        let ctime = if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            filetime_to_u64(creation)
+        } else {
+            0
+        };
+        return Some(ctime);
+    }
+    let mut code = 0u32;
+    if GetExitCodeProcess(h, &mut code) == 0 || code != STILL_ACTIVE as u32 {
+        return None;
+    }
+    let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+        zeroed();
+    if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+        if exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 {
+            return None;
+        }
+        return Some(filetime_to_u64(creation));
+    }
+    Some(0)
 }
 
 /// Return `(working_set_mb, creation_time_100ns)` for an active PID.
 pub fn get_process_ws_and_creation(pid: u32) -> Option<(u32, u64)> {
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        if !handle_is_alive(h) {
-            CloseHandle(h);
-            return None;
-        }
+        let (h, has_sync) = open_process_query(pid)?;
+        let _guard = HandleGuard(h);
+        let ctime = check_alive_and_creation(h, has_sync)?;
         let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
         pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         let ws_mb = if GetProcessMemoryInfo(
@@ -163,16 +249,6 @@ pub fn get_process_ws_and_creation(pid: u32) -> Option<(u32, u64)> {
         } else {
             0
         };
-        let mut creation: FILETIME = zeroed();
-        let mut exit: FILETIME = zeroed();
-        let mut kernel: FILETIME = zeroed();
-        let mut user: FILETIME = zeroed();
-        let ctime = if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-            filetime_to_u64(creation)
-        } else {
-            0
-        };
-        CloseHandle(h);
         Some((ws_mb, ctime))
     }
 }
@@ -180,10 +256,8 @@ pub fn get_process_ws_and_creation(pid: u32) -> Option<(u32, u64)> {
 /// Find all alive (`STILL_ACTIVE`) PIDs matching process name (case-insensitive, with or without `.exe`).
 pub fn find_all_pids_by_name(target: &str) -> Vec<u32> {
     let mut matched = Vec::new();
-    let want = target.trim().to_ascii_lowercase();
-    let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
-    let want_bytes = want_stem.as_bytes();
-    if want_bytes.is_empty() {
+    let want_stem = strip_exe_suffix_str(target.trim());
+    if want_stem.is_empty() {
         return matched;
     }
 
@@ -206,15 +280,9 @@ pub fn find_all_pids_by_name(target: &str) -> Vec<u32> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let mut base = &entry.szExeFile[..len];
-                if let Some(pos) = base.iter().rposition(|&c| c == b'\\' as u16) {
-                    base = &base[pos + 1..];
-                }
-                base = strip_exe_suffix_u16(base);
-                if u16_eq_ascii_ci(base, want_bytes) {
-                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    if !h.is_null() {
-                        let alive = handle_is_alive(h);
+                if proc_name_matches_u16(&entry.szExeFile[..len], want_stem) {
+                    if let Some((h, has_sync)) = open_process_query(pid) {
+                        let alive = handle_is_alive(h, has_sync);
                         CloseHandle(h);
                         if alive {
                             matched.push(pid);
@@ -240,7 +308,7 @@ pub struct PidCandidate {
 }
 
 /// Pick the best PID among same-name candidates:
-/// 1) highest local VRAM MB, 2) highest RAM Working Set MB, 3) newest creation time.
+/// 1) highest local VRAM MB, 2) highest RAM Working Set MB, 3) newest creation time, 4) PID tie-break.
 pub fn select_best_candidate(candidates: &[PidCandidate]) -> Option<PidCandidate> {
     candidates
         .iter()
@@ -250,6 +318,7 @@ pub fn select_best_candidate(candidates: &[PidCandidate]) -> Option<PidCandidate
                 .cmp(&b.local_vram_mb)
                 .then_with(|| a.ram_ws_mb.cmp(&b.ram_ws_mb))
                 .then_with(|| a.creation_100ns.cmp(&b.creation_100ns))
+                .then_with(|| a.pid.cmp(&b.pid))
         })
 }
 
@@ -284,6 +353,8 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 pub struct TargetProcessHandle {
     pub pid: u32,
     handle: HANDLE,
+    has_sync: bool,
+    creation_100ns: u64,
     logical_cpus: f64,
     prev_cpu_100ns: Option<u64>,
     prev_wall: Option<Instant>,
@@ -293,20 +364,19 @@ pub struct TargetProcessHandle {
 
 impl TargetProcessHandle {
     pub fn open(pid: u32) -> Option<Self> {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
-        // Reject zombie / already-exiting processes whose exit code is no longer STILL_ACTIVE
-        if !unsafe { handle_is_alive(handle) } {
+        let (handle, has_sync) = unsafe { open_process_query(pid)? };
+        // Reject zombie / already-exiting processes and record creation time in one query
+        let Some(creation_100ns) = (unsafe { check_alive_and_creation(handle, has_sync) }) else {
             unsafe {
                 CloseHandle(handle);
             }
             return None;
-        }
+        };
         Some(Self {
             pid,
             handle,
+            has_sync,
+            creation_100ns,
             logical_cpus: get_logical_cpu_count() as f64,
             prev_cpu_100ns: None,
             prev_wall: None,
@@ -315,11 +385,16 @@ impl TargetProcessHandle {
         })
     }
 
+    #[allow(dead_code)]
+    pub fn creation_time_100ns(&self) -> u64 {
+        self.creation_100ns
+    }
+
     pub fn is_alive(&self) -> bool {
         if self.exited {
             return false;
         }
-        unsafe { handle_is_alive(self.handle) }
+        unsafe { handle_is_alive(self.handle, self.has_sync) }
     }
 
     pub fn poll(&mut self, include_ram: bool, include_cpu: bool, include_handles: bool) -> ProcSample {
@@ -367,8 +442,8 @@ impl TargetProcessHandle {
                     match (self.prev_cpu_100ns, self.prev_wall) {
                         (Some(prev_cpu), Some(prev_t)) => {
                             let dt_100ns = now.duration_since(prev_t).as_nanos() as f64 / 100.0;
-                            // Minimum 100ms integration window eliminates 15.625ms Windows tick aliasing at >10Hz
-                            if dt_100ns >= 1_000_000.0 {
+                            // 85ms threshold: eliminates 15.625ms Windows tick aliasing at 20Hz while tolerating +-15ms jitter at 10Hz
+                            if dt_100ns >= 850_000.0 {
                                 if total_100ns >= prev_cpu {
                                     let dcpu = (total_100ns - prev_cpu) as f64;
                                     let pct = (dcpu / (dt_100ns * self.logical_cpus)) * 100.0;
@@ -385,6 +460,8 @@ impl TargetProcessHandle {
                             self.prev_wall = Some(now);
                         }
                     }
+                } else if !handle_is_alive(self.handle, self.has_sync) {
+                    self.exited = true;
                 }
             }
         }
@@ -453,5 +530,60 @@ mod tests {
             creation_100ns: 600,
         };
         assert_eq!(select_best_candidate(&[older, newer]).unwrap().pid, 2002);
+
+        // Full tie falls back deterministically to highest PID
+        let tie_a = PidCandidate {
+            pid: 3001,
+            local_vram_mb: 0,
+            ram_ws_mb: 50,
+            creation_100ns: 600,
+        };
+        let tie_b = PidCandidate {
+            pid: 3002,
+            local_vram_mb: 0,
+            ram_ws_mb: 50,
+            creation_100ns: 600,
+        };
+        assert_eq!(select_best_candidate(&[tie_b, tie_a]).unwrap().pid, 3002);
+    }
+
+    #[test]
+    fn proc_name_matching_supports_ascii_suffix_and_unicode() {
+        let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(proc_name_matches_u16(
+            &to_u16("GameClient.EXE"),
+            strip_exe_suffix_str("gameclient")
+        ));
+        assert!(proc_name_matches_u16(
+            &to_u16(r"C:\Bin\GameClient.exe"),
+            strip_exe_suffix_str("GameClient.exe")
+        ));
+        assert!(!proc_name_matches_u16(
+            &to_u16("GameClientHelper.exe"),
+            strip_exe_suffix_str("GameClient")
+        ));
+        assert!(proc_name_matches_u16(
+            &to_u16("测试进程.exe"),
+            strip_exe_suffix_str("测试进程")
+        ));
+        assert!(proc_name_matches_u16(
+            &to_u16("Тест.EXE"),
+            strip_exe_suffix_str("тест.exe")
+        ));
+        // Unpaired UTF-16 surrogate must not panic
+        assert!(!proc_name_matches_u16(&[0xD800, b'a' as u16], "тест"));
+        assert!(get_logical_cpu_count() >= 1);
+    }
+
+    #[test]
+    fn self_process_handle_opens_alive_and_polls() {
+        let pid = std::process::id();
+        let mut h = TargetProcessHandle::open(pid).expect("open self");
+        assert!(h.is_alive());
+        assert!(h.creation_time_100ns() > 0);
+        let s = h.poll(true, true, true);
+        assert!(s.sys_ram_avail_mb > 0);
+        assert!(s.target_ram_ws_mb > 0);
+        assert!(s.target_handles > 0);
     }
 }

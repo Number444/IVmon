@@ -70,14 +70,15 @@ impl FpsSensor {
         if self.target_pid != pid || was_paused {
             self.target_pid = pid;
             self.paused = false;
-            self.session.ctx.ring.clear();
-            if was_paused {
-                self.dropped_baseline = self.session.ctx.ring.dropped_count();
-            }
+            // Store target_pid BEFORE clearing ring so stale old-PID events cannot enter post-clear
             self.session
                 .ctx
                 .target_pid
                 .store(pid.unwrap_or(0), Ordering::Release);
+            self.session.ctx.ring.clear();
+            if was_paused {
+                self.dropped_baseline = self.session.ctx.ring.dropped_count();
+            }
             self.aggregator.reset_continuity();
         }
     }
@@ -115,7 +116,7 @@ impl FpsSensor {
 
     /// Drain all Present events buffered since the previous tick and compute this tick's snapshot.
     pub fn poll(&mut self) -> FpsSnapshot {
-        if !self.is_healthy() {
+        if self.paused || !self.is_healthy() {
             return FpsSnapshot::default();
         }
         let target_pid = self.target_pid;

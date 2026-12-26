@@ -159,10 +159,13 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
         return;
     }
 
-    // Fast PID filter first (~2 ns for non-target processes)
+    // Fast PID filter first (~2 ns for non-target processes; ignore invalid/kernel 0 and u32::MAX)
     let pid = rec.EventHeader.ProcessId;
+    if pid == 0 || pid == ETW_PID_PAUSED {
+        return;
+    }
     let tpid = ctx.target_pid.load(Ordering::Acquire);
-    if tpid == ETW_PID_PAUSED || (tpid != 0 && pid != tpid) {
+    if tpid != 0 && pid != tpid {
         return;
     }
 
@@ -183,22 +186,22 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Build an `EVENT_TRACE_PROPERTIES` buffer with trailing space for the session name.
-fn build_trace_properties(name_wide_len: usize) -> Vec<u8> {
+/// Build an 8-byte-aligned `EVENT_TRACE_PROPERTIES` buffer with trailing space for the session name.
+fn build_trace_properties(name_wide_len: usize) -> Vec<u64> {
     let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
     let name_bytes = name_wide_len * size_of::<u16>();
-    let total_size = props_size + name_bytes + 64;
-    let mut buf = vec![0u8; total_size];
+    let total_bytes = ((props_size + name_bytes + 64) + 7) & !7;
+    let mut buf = vec![0u64; total_bytes / 8];
     unsafe {
         let props = &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
-        props.Wnode.BufferSize = total_size as u32;
+        props.Wnode.BufferSize = total_bytes as u32;
         props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         props.Wnode.ClientContext = 1; // QPC clock resolution
         props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        // Buffer tuning: 32 KB * 2..16 buffers = 64-512 KB max kernel footprint
+        // Buffer tuning: 32 KB * 2..32 buffers = 64 KB idle, up to 1 MB max kernel footprint on burst
         props.BufferSize = 32; // 32 KB per buffer
         props.MinimumBuffers = 2;
-        props.MaximumBuffers = 16;
+        props.MaximumBuffers = 32;
         props.FlushTimer = 1; // 1s max flush latency
         props.LoggerNameOffset = props_size as u32;
     }
@@ -213,21 +216,32 @@ unsafe fn enable_provider_filtered(
 ) -> u32 {
     // Layout of EVENT_FILTER_EVENT_ID with N u16 IDs:
     //   FilterIn: u8 (1), Reserved: u8 (0), Count: u16 (N), Events: [u16; N]
+    // Use an 8-byte-aligned stack buffer for up to 14 event IDs (0 heap allocs).
     let filter_bytes_len = 4 + event_ids.len() * 2;
-    let mut filter_buf = vec![0u8; filter_bytes_len.max(size_of::<EVENT_FILTER_EVENT_ID>())];
-    filter_buf[0] = 1; // FilterIn = TRUE (allow only listed IDs)
-    filter_buf[1] = 0;
+    let mut stack_words = [0u64; 4];
+    let mut heap_words: Vec<u64> = Vec::new();
+    let filter_bytes: &mut [u8] = if filter_bytes_len <= stack_words.len() * 8
+        && size_of::<EVENT_FILTER_EVENT_ID>() <= stack_words.len() * 8
+    {
+        std::slice::from_raw_parts_mut(stack_words.as_mut_ptr() as *mut u8, stack_words.len() * 8)
+    } else {
+        let total_bytes = filter_bytes_len.max(size_of::<EVENT_FILTER_EVENT_ID>());
+        heap_words.resize((total_bytes + 7) / 8, 0);
+        std::slice::from_raw_parts_mut(heap_words.as_mut_ptr() as *mut u8, heap_words.len() * 8)
+    };
+    filter_bytes[0] = 1; // FilterIn = TRUE (allow only listed IDs)
+    filter_bytes[1] = 0;
     let cnt_bytes = (event_ids.len() as u16).to_le_bytes();
-    filter_buf[2] = cnt_bytes[0];
-    filter_buf[3] = cnt_bytes[1];
+    filter_bytes[2] = cnt_bytes[0];
+    filter_bytes[3] = cnt_bytes[1];
     for (i, &id) in event_ids.iter().enumerate() {
         let b = id.to_le_bytes();
-        filter_buf[4 + i * 2] = b[0];
-        filter_buf[4 + i * 2 + 1] = b[1];
+        filter_bytes[4 + i * 2] = b[0];
+        filter_bytes[4 + i * 2 + 1] = b[1];
     }
 
     let mut desc = EVENT_FILTER_DESCRIPTOR {
-        Ptr: filter_buf.as_ptr() as u64,
+        Ptr: filter_bytes.as_ptr() as u64,
         Size: filter_bytes_len as u32,
         Type: EVENT_FILTER_TYPE_EVENT_ID,
     };
@@ -292,6 +306,44 @@ pub fn query_qpc_now() -> u64 {
     c as u64
 }
 
+/// RAII guard ensuring an opened ETW kernel trace session is stopped on any early error path.
+struct TraceSessionGuard {
+    control_handle: CONTROLTRACE_HANDLE,
+    name_wide: Vec<u16>,
+    armed: bool,
+}
+
+impl TraceSessionGuard {
+    fn new(control_handle: CONTROLTRACE_HANDLE, name_wide: Vec<u16>) -> Self {
+        Self {
+            control_handle,
+            name_wide,
+            armed: true,
+        }
+    }
+
+    fn disarm_into_name(mut self) -> Vec<u16> {
+        self.armed = false;
+        std::mem::take(&mut self.name_wide)
+    }
+}
+
+impl Drop for TraceSessionGuard {
+    fn drop(&mut self) {
+        if self.armed && self.control_handle.Value != 0 {
+            let mut stop_buf = build_trace_properties(self.name_wide.len());
+            unsafe {
+                let _ = ControlTraceW(
+                    self.control_handle,
+                    self.name_wide.as_ptr(),
+                    stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+        }
+    }
+}
+
 /// Fast, residue-free ETW capability probe for `ivmon capabilities`.
 pub fn probe_etw_access() -> Result<(), String> {
     let name = format!("IVmon-FPS-Probe-{}", std::process::id());
@@ -316,14 +368,7 @@ pub fn probe_etw_access() -> Result<(), String> {
         if rc != ERROR_SUCCESS {
             return Err(format_etw_error(rc));
         }
-        // Immediately stop so zero kernel resources remain
-        let mut stop_buf = build_trace_properties(wide.len());
-        let _ = ControlTraceW(
-            handle,
-            wide.as_ptr(),
-            stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-            EVENT_TRACE_CONTROL_STOP,
-        );
+        let _guard = TraceSessionGuard::new(handle, wide);
     }
     Ok(())
 }
@@ -369,6 +414,8 @@ impl EtwSession {
             if rc != ERROR_SUCCESS {
                 return Err(format_etw_error(rc));
             }
+            let wide_ptr = wide.as_ptr() as *mut u16;
+            let session_guard = TraceSessionGuard::new(control_handle, wide);
 
             // Enable DXGI (Present + MPO Present) and D3D9 (Present) with kernel Event-ID filtering
             let rc_dxgi = enable_provider_filtered(
@@ -380,13 +427,6 @@ impl EtwSession {
                 enable_provider_filtered(control_handle, &GUID_D3D9, &[D3D9_EVENT_PRESENT_START]);
 
             if rc_dxgi != ERROR_SUCCESS && rc_d3d9 != ERROR_SUCCESS {
-                let mut stop_buf = build_trace_properties(wide.len());
-                let _ = ControlTraceW(
-                    control_handle,
-                    wide.as_ptr(),
-                    stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
                 return Err(format!(
                     "failed to enable DXGI ({}) and D3D9 ({}) ETW providers",
                     format_etw_error(rc_dxgi),
@@ -399,7 +439,7 @@ impl EtwSession {
             let ctx_ptr = Arc::as_ptr(&ctx) as *mut c_void;
 
             let mut logfile: EVENT_TRACE_LOGFILEW = zeroed();
-            logfile.LoggerName = wide.as_ptr() as *mut u16;
+            logfile.LoggerName = wide_ptr;
             logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
                 | PROCESS_TRACE_MODE_EVENT_RECORD
                 | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
@@ -408,13 +448,6 @@ impl EtwSession {
 
             let trace_handle = OpenTraceW(&mut logfile);
             if trace_handle.Value == INVALID_PROCESSTRACE_HANDLE_VAL {
-                let mut stop_buf = build_trace_properties(wide.len());
-                let _ = ControlTraceW(
-                    control_handle,
-                    wide.as_ptr(),
-                    stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
                 return Err("OpenTraceW failed for realtime ETW FPS session".to_string());
             }
 
@@ -439,16 +472,10 @@ impl EtwSession {
                 })
                 .map_err(|e| {
                     let _ = CloseTrace(trace_handle);
-                    let mut stop_buf = build_trace_properties(wide.len());
-                    let _ = ControlTraceW(
-                        control_handle,
-                        wide.as_ptr(),
-                        stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-                        EVENT_TRACE_CONTROL_STOP,
-                    );
                     format!("failed to spawn ETW consumer thread: {e}")
                 })?;
 
+            let wide = session_guard.disarm_into_name();
             Ok(Self {
                 session_name_wide: wide,
                 control_handle,
@@ -489,7 +516,7 @@ impl EtwSession {
         let mut lost = (0u32, 0u32);
         if !self.stopped {
             self.stopped = true;
-            unsafe {
+            let stop_ok = unsafe {
                 let mut stop_buf = build_trace_properties(self.session_name_wide.len());
                 let stop_ptr = stop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
                 let rc = ControlTraceW(
@@ -501,14 +528,28 @@ impl EtwSession {
                 if rc == ERROR_SUCCESS {
                     let props = &*stop_ptr;
                     lost = (props.EventsLost, props.RealTimeBuffersLost);
+                    true
+                } else {
+                    false
                 }
-            }
-            if let Some(th) = self.thread.take() {
-                let _ = th.join();
-            }
-            self.ctx.stopping.store(true, Ordering::Release);
-            unsafe {
-                let _ = CloseTrace(self.trace_handle);
+            };
+            if stop_ok {
+                if let Some(th) = self.thread.take() {
+                    let _ = th.join();
+                }
+                self.ctx.stopping.store(true, Ordering::Release);
+                unsafe {
+                    let _ = CloseTrace(self.trace_handle);
+                }
+            } else {
+                // ControlTraceW failed: unblock ProcessTrace immediately via CloseTrace before join
+                self.ctx.stopping.store(true, Ordering::Release);
+                unsafe {
+                    let _ = CloseTrace(self.trace_handle);
+                }
+                if let Some(th) = self.thread.take() {
+                    let _ = th.join();
+                }
             }
         }
         lost
@@ -554,5 +595,46 @@ mod tests {
         let mut drained = 0usize;
         ring.drain(|_, _| drained += 1);
         assert_eq!(drained, 0);
+    }
+
+    #[test]
+    fn ring_wraparound_preserves_order_and_data() {
+        let ring = SpscFrameRing::new();
+        let mut next_push = 1u64;
+        let mut next_expected = 1u64;
+        // Exercise multiple full wrap-arounds of the 4096-slot ring
+        for round in 0..10u64 {
+            let batch = 1500;
+            for _ in 0..batch {
+                ring.push(next_push * 100, (next_push as u32) ^ 0x55);
+                next_push += 1;
+            }
+            ring.drain(|ts, pid| {
+                assert_eq!(ts, next_expected * 100, "round {round}");
+                assert_eq!(pid, (next_expected as u32) ^ 0x55, "round {round}");
+                next_expected += 1;
+            });
+        }
+        assert_eq!(next_expected, next_push);
+        assert_eq!(ring.dropped_count(), 0);
+    }
+
+    #[test]
+    fn trace_properties_buffer_is_aligned_and_sized() {
+        let buf = build_trace_properties(32);
+        let ptr = buf.as_ptr() as usize;
+        assert_eq!(ptr % std::mem::align_of::<EVENT_TRACE_PROPERTIES>(), 0);
+        let props = unsafe { &*(buf.as_ptr() as *const EVENT_TRACE_PROPERTIES) };
+        assert_eq!(props.Wnode.BufferSize as usize, buf.len() * 8);
+        assert_eq!(props.MaximumBuffers, 32);
+    }
+
+    #[test]
+    fn trace_session_guard_disarm_and_zero_handle_are_safe() {
+        let wide = to_wide_null("IVmon-Test-Guard");
+        let g1 = TraceSessionGuard::new(CONTROLTRACE_HANDLE { Value: 0 }, wide.clone());
+        assert_eq!(g1.disarm_into_name(), wide);
+        let g2 = TraceSessionGuard::new(CONTROLTRACE_HANDLE { Value: 0 }, wide);
+        drop(g2);
     }
 }

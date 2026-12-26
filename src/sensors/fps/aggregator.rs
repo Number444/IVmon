@@ -46,6 +46,13 @@ const HIST_BUCKETS: usize = 1601;
 
 #[inline]
 fn ms_to_bucket(ms: f64) -> usize {
+    if !ms.is_finite() {
+        return if ms.is_sign_positive() && ms.is_infinite() {
+            HIST_BUCKETS - 1
+        } else {
+            0
+        };
+    }
     if ms < 0.0 {
         0
     } else if ms < 5.0 {
@@ -78,7 +85,15 @@ fn bucket_to_ms(idx: usize) -> f64 {
 
 #[inline]
 fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 10.0).round() / 10.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
 }
 
 #[inline]
@@ -94,6 +109,7 @@ fn ms_to_fps(ms: f64) -> f64 {
 pub struct FpsAggregator {
     qpc_freq: u64,
     ms_per_qpc_tick: f64,
+    min_dup_dt_qpc: u64,
     max_gap_qpc: u64,
     last_qpc: Option<u64>,
     /// Sliding 1-second window of `(qpc_timestamp, dt_qpc)`.
@@ -123,6 +139,8 @@ impl FpsAggregator {
         Self {
             qpc_freq: freq,
             ms_per_qpc_tick: 1000.0 / (freq as f64),
+            // Coalesce duplicate/thunk/MPO Present events arriving within < 0.2 ms (> 5000 FPS)
+            min_dup_dt_qpc: freq / 5000,
             max_gap_qpc: freq.saturating_mul(10),
             last_qpc: None,
             window: VecDeque::with_capacity(2048),
@@ -185,12 +203,13 @@ impl FpsAggregator {
             }
         }
 
-        self.total_frames += 1;
-        self.tick_presents = self.tick_presents.saturating_add(1);
-
         if let Some(prev) = self.last_qpc {
-            if qpc_ts > prev {
+            if qpc_ts >= prev {
                 let dt_qpc = qpc_ts - prev;
+                if dt_qpc == 0 || dt_qpc < self.min_dup_dt_qpc {
+                    // Duplicate / same-frame MPO or D3D9-over-DXGI thunk Present: ignore completely
+                    return;
+                }
                 // Ignore absurd gaps > 10s (e.g. minimized/alt-tabbed/suspended process)
                 if dt_qpc <= self.max_gap_qpc {
                     if dt_qpc > self.tick_max_dt_qpc {
@@ -199,17 +218,17 @@ impl FpsAggregator {
                     if dt_qpc > self.max_dt_qpc {
                         self.max_dt_qpc = dt_qpc;
                     }
-                    self.sum_dt_qpc += dt_qpc as u128;
-                    self.total_deltas += 1;
+                    self.sum_dt_qpc = self.sum_dt_qpc.saturating_add(dt_qpc as u128);
+                    self.total_deltas = self.total_deltas.saturating_add(1);
 
                     let dt_ms = (dt_qpc as f64) * self.ms_per_qpc_tick;
                     let b = ms_to_bucket(dt_ms);
                     self.hist[b] = self.hist[b].saturating_add(1);
                     if dt_ms >= 50.0 {
-                        self.hitches_50ms += 1;
+                        self.hitches_50ms = self.hitches_50ms.saturating_add(1);
                     }
                     if dt_ms >= 100.0 {
-                        self.hitches_100ms += 1;
+                        self.hitches_100ms = self.hitches_100ms.saturating_add(1);
                     }
 
                     self.window.push_back((qpc_ts, dt_qpc));
@@ -217,6 +236,8 @@ impl FpsAggregator {
                 }
             }
         }
+        self.total_frames = self.total_frames.saturating_add(1);
+        self.tick_presents = self.tick_presents.saturating_add(1);
         self.last_qpc = Some(self.last_qpc.map_or(qpc_ts, |p| p.max(qpc_ts)));
     }
 
@@ -335,15 +356,19 @@ impl FpsAggregator {
         if self.total_deltas == 0 {
             return 0.0;
         }
-        let target = ((self.total_deltas as f64) * q).ceil().max(1.0) as u64;
+        let max_dt_ms = (self.max_dt_qpc as f64) * self.ms_per_qpc_tick;
+        let target = (((self.total_deltas as f64) * q).ceil().max(1.0) as u64).min(self.total_deltas);
+        if target == self.total_deltas {
+            return max_dt_ms;
+        }
         let mut acc = 0u64;
         for (i, &cnt) in self.hist.iter().enumerate() {
             acc += cnt as u64;
             if acc >= target {
-                return bucket_to_ms(i);
+                return bucket_to_ms(i).min(max_dt_ms);
             }
         }
-        (self.max_dt_qpc as f64) * self.ms_per_qpc_tick
+        max_dt_ms
     }
 
     /// Build exact session-wide summary (returns None if no frame deltas were recorded).
@@ -557,5 +582,120 @@ mod tests {
             sum.frametime_ms_max
         );
         assert!((sum.fps_avg - 60.0).abs() <= 0.5);
+    }
+
+    #[test]
+    fn reset_continuity_and_reset_all_clear_gaps_cleanly() {
+        let freq = 10_000_000u64;
+        let mut agg = FpsAggregator::new(freq);
+        let step = freq / 60;
+        let mut qpc = freq;
+        for _ in 0..30 {
+            agg.push_event(qpc, 100, Some(100));
+            qpc += step;
+        }
+        // Rebind to new PID after a 2-second gap: reset_continuity must prevent a 2s hitch
+        agg.reset_continuity();
+        qpc += freq * 2;
+        for _ in 0..30 {
+            agg.push_event(qpc, 200, Some(200));
+            qpc += step;
+        }
+        let sum = agg.build_session_summary(0).unwrap();
+        assert_eq!(sum.hitches_100ms, 0);
+        assert!(sum.frametime_ms_max <= 17.0);
+
+        agg.reset_all();
+        assert!(agg.build_session_summary(0).is_none());
+        let snap = agg.finish_tick(qpc);
+        assert_eq!(snap, FpsSnapshot::default());
+    }
+
+    #[test]
+    fn duplicate_and_sub_200us_presents_are_deduplicated() {
+        let freq = 10_000_000u64;
+        let mut agg = FpsAggregator::new(freq);
+        let step = freq / 60; // 16.6667 ms
+        let dup_offset = freq / 20_000; // 50 us (< 200 us threshold)
+        let mut qpc = freq;
+        for _ in 0..60 {
+            agg.push_event(qpc, 55, Some(55));
+            // Same-timestamp duplicate and 50 us DXGI/D3D9/MPO double-fire
+            agg.push_event(qpc, 55, Some(55));
+            agg.push_event(qpc + dup_offset, 55, Some(55));
+            qpc += step;
+        }
+        let snap = agg.finish_tick(qpc);
+        assert_eq!(snap.present_count, 60);
+        assert!(
+            (snap.fps_dfps as i32 - 600).abs() <= 5,
+            "expected ~600 dfps after dedup, got {}",
+            snap.fps_dfps
+        );
+        let sum = agg.build_session_summary(0).unwrap();
+        assert_eq!(sum.total_frames, 60);
+        assert!((sum.fps_avg - 60.0).abs() <= 0.5);
+    }
+
+    #[test]
+    fn huge_qpc_jump_over_10s_and_overflow_bucket_handled_safely() {
+        let freq = 10_000_000u64;
+        let mut agg = FpsAggregator::new(freq);
+        let step = freq / 60;
+        let mut qpc = freq;
+        for _ in 0..30 {
+            agg.push_event(qpc, 88, Some(88));
+            qpc += step;
+        }
+        // >10s jump (e.g. minimized/sleep): must not record hitch or distort window
+        qpc += freq * 15;
+        agg.push_event(qpc, 88, Some(88));
+        // 6.0s hitch (<10s max_gap_qpc): enters overflow bucket [1600]
+        qpc += freq * 6;
+        agg.push_event(qpc, 88, Some(88));
+
+        let sum = agg.build_session_summary(0).unwrap();
+        assert_eq!(sum.hitches_100ms, 1);
+        assert!(sum.frametime_ms_max >= 6000.0);
+
+        // Bucket edge safety including NaN / Inf / negative
+        assert_eq!(ms_to_bucket(-5.0), 0);
+        assert_eq!(ms_to_bucket(f64::NAN), 0);
+        assert_eq!(ms_to_bucket(f64::INFINITY), HIST_BUCKETS - 1);
+        assert_eq!(ms_to_bucket(5000.0), HIST_BUCKETS - 1);
+    }
+
+    #[test]
+    fn tiny_frame_counts_1_to_5_preserve_exact_low_percentiles_and_monotonicity() {
+        let freq = 10_000_000u64;
+        // 2 frames -> 1 delta (5.01 ms): p50 == p95 == p99 == p999 == max == avg, never > max
+        let mut agg1 = FpsAggregator::new(freq);
+        agg1.push_event(freq, 10, Some(10));
+        agg1.push_event(freq + 50_100, 10, Some(10)); // 5.01 ms
+        let s1 = agg1.build_session_summary(0).unwrap();
+        assert_eq!(s1.frametime_ms_avg, 5.0);
+        assert_eq!(s1.frametime_ms_max, 5.0);
+        assert_eq!(s1.frametime_ms_p95, 5.0);
+        assert_eq!(s1.frametime_ms_p99, 5.0);
+        assert_eq!(s1.fps_1pct_low, s1.fps_0_1pct_low);
+        assert_eq!(s1.fps_med, s1.fps_avg);
+
+        // 6 frames -> 5 deltas [10ms, 10ms, 10ms, 10ms, 120ms]: p95/p99/p999 select exact 120ms max
+        let mut agg5 = FpsAggregator::new(freq);
+        let mut qpc = freq;
+        agg5.push_event(qpc, 10, Some(10));
+        for _ in 0..4 {
+            qpc += freq / 100; // 10 ms
+            agg5.push_event(qpc, 10, Some(10));
+        }
+        qpc += (freq / 1000) * 120; // 120 ms
+        agg5.push_event(qpc, 10, Some(10));
+        let s5 = agg5.build_session_summary(0).unwrap();
+        assert_eq!(s5.total_frames, 6);
+        assert_eq!(s5.frametime_ms_max, 120.0);
+        assert_eq!(s5.frametime_ms_p95, 120.0);
+        assert_eq!(s5.frametime_ms_p99, 120.0);
+        assert_eq!(s5.fps_1pct_low, s5.fps_0_1pct_low);
+        assert!(s5.fps_1pct_low <= s5.fps_avg && s5.fps_avg <= s5.fps_med);
     }
 }

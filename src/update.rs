@@ -7,11 +7,13 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 const CACHE_TTL_OK_SECS: u64 = 6 * 3600;
 const CACHE_TTL_ERR_SECS: u64 = 3600;
+const MAX_CACHE_FILE_BYTES: usize = 64 * 1024;
 
 const CNB_HOST: &str = "cnb.cool";
 const CNB_LATEST_PATH: &str = "/Number4444/IVmon/-/releases/latest";
@@ -85,12 +87,7 @@ impl UpdateChecker {
         let current = env!("CARGO_PKG_VERSION");
         let now_s = epoch_secs();
         let cache = read_cache()?;
-        let ttl = if cache.ok {
-            CACHE_TTL_OK_SECS
-        } else {
-            CACHE_TTL_ERR_SECS
-        };
-        if now_s.saturating_sub(cache.checked_at_s) < ttl {
+        if is_cache_fresh(&cache, now_s) {
             build_notice_from_cache(current, &cache)
         } else {
             None
@@ -111,12 +108,7 @@ impl UpdateChecker {
         let now_s = epoch_secs();
 
         if let Some(cache) = read_cache() {
-            let ttl = if cache.ok {
-                CACHE_TTL_OK_SECS
-            } else {
-                CACHE_TTL_ERR_SECS
-            };
-            if now_s.saturating_sub(cache.checked_at_s) < ttl {
+            if is_cache_fresh(&cache, now_s) {
                 let notice = build_notice_from_cache(&current, &cache);
                 return Self {
                     rx: None,
@@ -218,9 +210,33 @@ fn cache_path() -> PathBuf {
     std::env::temp_dir().join("ivmon_update_check.json")
 }
 
-fn read_cache() -> Option<UpdateCache> {
-    let txt = std::fs::read_to_string(cache_path()).ok()?;
+fn parse_cache_str(txt: &str) -> Option<UpdateCache> {
+    if txt.len() > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
     serde_json::from_str(txt.trim_start_matches('\u{feff}')).ok()
+}
+
+fn is_cache_fresh(cache: &UpdateCache, now_s: u64) -> bool {
+    if cache.checked_at_s > now_s {
+        return false;
+    }
+    let ttl = if cache.ok {
+        CACHE_TTL_OK_SECS
+    } else {
+        CACHE_TTL_ERR_SECS
+    };
+    now_s - cache.checked_at_s < ttl
+}
+
+fn read_cache() -> Option<UpdateCache> {
+    let path = cache_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_CACHE_FILE_BYTES as u64 {
+        return None;
+    }
+    let txt = std::fs::read_to_string(path).ok()?;
+    parse_cache_str(&txt)
 }
 
 fn write_cache(cache: &UpdateCache) {
@@ -229,7 +245,15 @@ fn write_cache(cache: &UpdateCache) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(txt) = serde_json::to_string(cache) {
-        let _ = std::fs::write(&path, txt);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &txt).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(&path, txt);
+            }
+        } else {
+            let _ = std::fs::write(&path, txt);
+        }
     }
 }
 
@@ -274,19 +298,35 @@ pub(crate) fn parse_semver_triple(s: &str) -> Option<(u64, u64, u64)> {
 
 pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
     match (parse_semver_triple(current), parse_semver_triple(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
+        (Some(cur), Some(lat)) => {
+            if lat != cur {
+                lat > cur
+            } else {
+                // Stable release (no `-prerelease`) is newer than a prerelease of the same triple
+                let cur_pre = current.trim().split('+').next().is_some_and(|s| s.contains('-'));
+                let lat_pre = latest.trim().split('+').next().is_some_and(|s| s.contains('-'));
+                cur_pre && !lat_pre
+            }
+        }
         _ => false,
     }
 }
 
-/// Extract version tag from a redirect Location header like `/Number4444/IVmon/-/releases/tag/v0.2.1`.
+/// Extract stable version tag from a redirect Location header like `/Number4444/IVmon/-/releases/tag/v0.2.1`.
 pub(crate) fn extract_version_from_location(loc: &str) -> Option<String> {
+    if loc.len() > 2048 {
+        return None;
+    }
     let idx = loc.rfind("/tag/")?;
     let after = &loc[idx + 5..];
     let tag = after.split(['?', '#', '/']).next()?.trim();
     let ver = tag.trim_start_matches(['v', 'V']);
-    parse_semver_triple(ver)?;
-    Some(ver.to_string())
+    // Skip prerelease tags (e.g. v0.3.1-rc1) so stable installs aren't prompted with unstable releases
+    if ver.is_empty() || ver.len() > 32 || ver.contains('-') {
+        return None;
+    }
+    let (maj, min, pat) = parse_semver_triple(ver)?;
+    Some(format!("{maj}.{min}.{pat}"))
 }
 
 fn fetch_latest_release() -> Option<(String, String, String)> {
@@ -395,19 +435,25 @@ fn winhttp_head_location(host_w: &[u16], path_w: &[u16]) -> Option<String> {
             return None;
         }
 
-        let mut buf_bytes: u32 = 0;
-        let _ = WinHttpQueryHeaders(
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
             h_req,
-            WINHTTP_QUERY_LOCATION,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             std::ptr::null(),
+            &mut status_code as *mut u32 as *mut core::ffi::c_void,
+            &mut status_size,
             std::ptr::null_mut(),
-            &mut buf_bytes,
-            std::ptr::null_mut(),
-        );
-        if buf_bytes == 0 || buf_bytes > 8192 {
+        ) == 0
+        {
             return None;
         }
-        let mut buf: Vec<u16> = vec![0u16; (buf_bytes as usize / 2) + 1];
+        if !matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            return None;
+        }
+
+        let mut buf = [0u16; 1024];
+        let mut buf_bytes: u32 = (buf.len() * std::mem::size_of::<u16>()) as u32;
         if WinHttpQueryHeaders(
             h_req,
             WINHTTP_QUERY_LOCATION,
@@ -435,8 +481,11 @@ mod tests {
         assert!(is_newer_version("0.2.0", "0.2.1"));
         assert!(is_newer_version("0.2.1", "0.10.0"));
         assert!(is_newer_version("0.2.1", "1.0.0"));
+        assert!(is_newer_version("0.3.0-dev", "0.3.0"));
+        assert!(is_newer_version("v0.2.9", "0.3"));
         assert!(!is_newer_version("0.2.1", "0.2.1"));
         assert!(!is_newer_version("0.2.2", "0.2.1"));
+        assert!(!is_newer_version("0.3.0", "0.3.0-rc1"));
         assert!(!is_newer_version("0.2.1", "invalid"));
     }
 
@@ -453,8 +502,41 @@ mod tests {
             Some("1.3.0".to_string())
         );
         assert_eq!(
+            extract_version_from_location("/Number4444/IVmon/-/releases/tag/v0.3.1-rc1"),
+            None
+        );
+        assert_eq!(
             extract_version_from_location("/Number4444/IVmon/-/releases"),
             None
+        );
+    }
+
+    #[test]
+    fn disabled_checker_resolves_immediately_without_blocking() {
+        let mut checker = UpdateChecker::start(true);
+        assert!(checker.peek_ready().is_none());
+        assert!(checker.finish(Duration::from_millis(10)).is_none());
+    }
+
+    #[test]
+    fn corrupt_oversized_and_skewed_caches_are_rejected_safely() {
+        assert!(parse_cache_str("").is_none());
+        assert!(parse_cache_str("{not json").is_none());
+        assert!(parse_cache_str(&"x".repeat(MAX_CACHE_FILE_BYTES + 1)).is_none());
+
+        let bom_ok = "\u{feff}{\"checked_at_s\":1000,\"ok\":true,\"latest_version\":\"0.4.0\"}";
+        let parsed = parse_cache_str(bom_ok).unwrap();
+        assert!(is_cache_fresh(&parsed, 1000 + CACHE_TTL_OK_SECS - 1));
+        assert!(!is_cache_fresh(&parsed, 1000 + CACHE_TTL_OK_SECS));
+        // Future timestamp (backward clock skew / corrupt value) must not stay valid forever
+        assert!(!is_cache_fresh(&parsed, 999));
+
+        // Oversized or build-tagged Location headers are normalized/rejected safely
+        let long_loc = format!("https://example.com/{}/tag/v0.4.0", "a".repeat(2100));
+        assert_eq!(extract_version_from_location(&long_loc), None);
+        assert_eq!(
+            extract_version_from_location("/Number4444/IVmon/-/releases/tag/v0.4.0+build9"),
+            Some("0.4.0".to_string())
         );
     }
 

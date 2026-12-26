@@ -1,5 +1,5 @@
 use crate::sensors::fps::FpsSessionSummary;
-use crate::storage::analyze::{HitchSpike, MetricStats, SummaryReport};
+use crate::storage::analyze::{HitchSpike, HitchSummary, MetricStats, SummaryReport};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -45,6 +45,19 @@ pub struct TopHitchesDiff {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HitchClustersDiff {
+    pub cluster_count_a: usize,
+    pub cluster_count_b: usize,
+    pub cluster_count_delta: i64,
+    pub hitch_ticks_50ms_a: usize,
+    pub hitch_ticks_50ms_b: usize,
+    pub hitch_ticks_50ms_delta: i64,
+    pub hitch_ticks_100ms_a: usize,
+    pub hitch_ticks_100ms_b: usize,
+    pub hitch_ticks_100ms_delta: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MetricDiff {
     pub med_a: f64,
     pub med_b: f64,
@@ -70,6 +83,8 @@ pub struct DiffReport {
     pub fps_diff: Option<FpsDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_hitches_diff: Option<TopHitchesDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hitch_clusters_diff: Option<HitchClustersDiff>,
     pub metrics_diff: BTreeMap<String, MetricDiff>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub only_in_a: Vec<String>,
@@ -80,6 +95,9 @@ pub struct DiffReport {
 
 #[inline]
 fn round1(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
     let r = (v * 10.0).round() / 10.0;
     if r == 0.0 {
         0.0
@@ -90,7 +108,7 @@ fn round1(v: f64) -> f64 {
 
 #[inline]
 fn pct_change(a: f64, b: f64) -> Option<f64> {
-    if a.abs() > 1e-9 {
+    if a.is_finite() && b.is_finite() && a.abs() > 1e-9 {
         Some(round1(((b - a) / a) * 100.0))
     } else {
         None
@@ -167,6 +185,35 @@ fn build_top_hitches_diff(a: &[HitchSpike], b: &[HitchSpike]) -> Option<TopHitch
     })
 }
 
+fn build_hitch_clusters_diff(
+    a: Option<&HitchSummary>,
+    b: Option<&HitchSummary>,
+) -> Option<HitchClustersDiff> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let ca = a.map(|h| h.cluster_count).unwrap_or(0);
+    let cb = b.map(|h| h.cluster_count).unwrap_or(0);
+    let t50_a = a.map(|h| h.hitch_ticks_50ms).unwrap_or(0);
+    let t50_b = b.map(|h| h.hitch_ticks_50ms).unwrap_or(0);
+    let t100_a = a.map(|h| h.hitch_ticks_100ms).unwrap_or(0);
+    let t100_b = b.map(|h| h.hitch_ticks_100ms).unwrap_or(0);
+    let delta = |x: usize, y: usize| -> i64 {
+        (y as i128 - x as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    };
+    Some(HitchClustersDiff {
+        cluster_count_a: ca,
+        cluster_count_b: cb,
+        cluster_count_delta: delta(ca, cb),
+        hitch_ticks_50ms_a: t50_a,
+        hitch_ticks_50ms_b: t50_b,
+        hitch_ticks_50ms_delta: delta(t50_a, t50_b),
+        hitch_ticks_100ms_a: t100_a,
+        hitch_ticks_100ms_b: t100_b,
+        hitch_ticks_100ms_delta: delta(t100_a, t100_b),
+    })
+}
+
 fn build_metric_diff(a: &MetricStats, b: &MetricStats) -> MetricDiff {
     MetricDiff {
         med_a: round1(a.med),
@@ -191,8 +238,11 @@ fn push_fps_verdict(
     min_abs: f64,
     unit: &str,
 ) {
-    let pct_sig = d.pct.map(|p| p.abs() >= min_pct).unwrap_or(false);
-    if !pct_sig && d.delta.abs() < min_abs {
+    let sig = match d.pct {
+        Some(p) => p.abs() >= min_pct && d.delta.abs() >= min_abs,
+        None => d.delta.abs() >= min_abs,
+    };
+    if !sig {
         return;
     }
     let improved = if higher_is_better {
@@ -238,6 +288,7 @@ const METRIC_VERDICT_RULES: &[MetricVerdictRule] = &[
 fn build_verdict(
     fps_diff: Option<&FpsDiff>,
     top_hitches_diff: Option<&TopHitchesDiff>,
+    hitch_clusters_diff: Option<&HitchClustersDiff>,
     metrics_diff: &BTreeMap<String, MetricDiff>,
     only_in_a: &[String],
     only_in_b: &[String],
@@ -282,10 +333,27 @@ fn build_verdict(
         }
     }
 
+    if let Some(hc) = hitch_clusters_diff {
+        if hc.cluster_count_delta != 0 {
+            let tag = if hc.cluster_count_delta < 0 {
+                "improved"
+            } else {
+                "regressed"
+            };
+            verdict.push(format!(
+                "hitch_clusters {:+} ({tag})",
+                hc.cluster_count_delta
+            ));
+        }
+    }
+
     for rule in METRIC_VERDICT_RULES {
         if let Some(m) = metrics_diff.get(rule.key) {
-            let pct_sig = m.med_pct.map(|p| p.abs() >= rule.min_pct).unwrap_or(false);
-            if m.med_delta.abs() >= rule.min_abs || pct_sig {
+            let sig = match m.med_pct {
+                Some(p) => m.med_delta.abs() >= rule.min_abs && p.abs() >= rule.min_pct,
+                None => m.med_delta.abs() >= rule.min_abs,
+            };
+            if sig {
                 let improved = if rule.higher_is_better {
                     m.med_delta > 0.0
                 } else {
@@ -301,14 +369,32 @@ fn build_verdict(
     }
 
     if !only_in_a.is_empty() || !only_in_b.is_empty() {
-        let mut parts = Vec::new();
+        let mut msg = String::from("partial channel profile (");
         if !only_in_a.is_empty() {
-            parts.push(format!("only_in_a=[{}]", only_in_a.join(", ")));
+            msg.push_str("only_in_a=[");
+            for (i, k) in only_in_a.iter().enumerate() {
+                if i > 0 {
+                    msg.push_str(", ");
+                }
+                msg.push_str(k);
+            }
+            msg.push(']');
         }
         if !only_in_b.is_empty() {
-            parts.push(format!("only_in_b=[{}]", only_in_b.join(", ")));
+            if !only_in_a.is_empty() {
+                msg.push_str("; ");
+            }
+            msg.push_str("only_in_b=[");
+            for (i, k) in only_in_b.iter().enumerate() {
+                if i > 0 {
+                    msg.push_str(", ");
+                }
+                msg.push_str(k);
+            }
+            msg.push(']');
         }
-        verdict.push(format!("partial channel profile ({})", parts.join("; ")));
+        msg.push(')');
+        verdict.push(msg);
     }
 
     if verdict.is_empty() {
@@ -330,6 +416,8 @@ pub fn build_diff(
     };
 
     let top_hitches_diff = build_top_hitches_diff(&a.top_hitches, &b.top_hitches);
+    let hitch_clusters_diff =
+        build_hitch_clusters_diff(a.hitch_summary.as_ref(), b.hitch_summary.as_ref());
 
     let mut metrics_diff = BTreeMap::new();
     let mut only_in_a = Vec::new();
@@ -357,6 +445,7 @@ pub fn build_diff(
     let verdict = build_verdict(
         fps_diff.as_ref(),
         top_hitches_diff.as_ref(),
+        hitch_clusters_diff.as_ref(),
         &metrics_diff,
         &only_in_a,
         &only_in_b,
@@ -371,6 +460,7 @@ pub fn build_diff(
         samples_b: b.samples,
         fps_diff,
         top_hitches_diff,
+        hitch_clusters_diff,
         metrics_diff,
         only_in_a,
         only_in_b,
@@ -378,36 +468,59 @@ pub fn build_diff(
     }
 }
 
-fn fmt_opt_pct(pct: Option<f64>) -> String {
-    match pct {
-        Some(p) => format!("{p:+.1}%"),
-        None => "-".to_string(),
+struct OptPct(Option<f64>);
+
+impl std::fmt::Display for OptPct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(p) => write!(f, "{p:+.1}%"),
+            None => f.write_str("-"),
+        }
     }
 }
 
-fn fmt_opt_spike(ms: Option<f64>, t_s: Option<f64>) -> String {
-    match (ms, t_s) {
-        (Some(m), Some(t)) => format!("{m:.1} (t={t:.1}s)"),
-        (Some(m), None) => format!("{m:.1}"),
-        _ => "-".to_string(),
+struct OptSpike(Option<f64>, Option<f64>);
+
+impl std::fmt::Display for OptSpike {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.0, self.1) {
+            (Some(m), Some(t)) => write!(f, "{m:.1} (t={t:.1}s)"),
+            (Some(m), None) => write!(f, "{m:.1}"),
+            _ => f.write_str("-"),
+        }
     }
 }
 
-fn fmt_opt_signed(v: Option<f64>) -> String {
-    match v {
-        Some(d) => format!("{d:+.1}"),
-        None => "-".to_string(),
+struct OptSigned(Option<f64>);
+
+impl std::fmt::Display for OptSigned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(d) => write!(f, "{d:+.1}"),
+            None => f.write_str("-"),
+        }
     }
 }
 
-fn sanitize_cell(s: &str) -> String {
-    s.replace('|', "/")
+struct SanitizedCell<'a>(&'a str);
+
+impl std::fmt::Display for SanitizedCell<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for ch in self.0.chars() {
+            if ch == '|' {
+                f.write_str("/")?;
+            } else {
+                write!(f, "{ch}")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn format_diff_markdown(diff: &DiffReport) -> String {
     let mut out = String::with_capacity(2048);
-    let la = sanitize_cell(&diff.label_a);
-    let lb = sanitize_cell(&diff.label_b);
+    let la = SanitizedCell(&diff.label_a);
+    let lb = SanitizedCell(&diff.label_b);
 
     let _ = writeln!(out, "# IVmon A/B Diff: `{la}` vs `{lb}`");
     let _ = writeln!(out);
@@ -450,7 +563,7 @@ pub fn format_diff_markdown(diff: &DiffReport) -> String {
                 d.a,
                 d.b,
                 d.delta,
-                fmt_opt_pct(d.pct)
+                OptPct(d.pct)
             );
         }
         let hitch_rows = [
@@ -464,7 +577,7 @@ pub fn format_diff_markdown(diff: &DiffReport) -> String {
                 d.a,
                 d.b,
                 d.delta,
-                fmt_opt_pct(d.pct)
+                OptPct(d.pct)
             );
         }
     }
@@ -482,9 +595,31 @@ pub fn format_diff_markdown(diff: &DiffReport) -> String {
         let _ = writeln!(
             out,
             "| worst_spike_ms | {} | {} | {} |",
-            fmt_opt_spike(th.worst_ms_a, th.worst_t_s_a),
-            fmt_opt_spike(th.worst_ms_b, th.worst_t_s_b),
-            fmt_opt_signed(th.worst_ms_delta)
+            OptSpike(th.worst_ms_a, th.worst_t_s_a),
+            OptSpike(th.worst_ms_b, th.worst_t_s_b),
+            OptSigned(th.worst_ms_delta)
+        );
+    }
+
+    if let Some(ref hc) = diff.hitch_clusters_diff {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Hitch Clusters");
+        let _ = writeln!(out, "| Metric | {la} | {lb} | Delta |");
+        let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
+        let _ = writeln!(
+            out,
+            "| cluster_count | {} | {} | {:+} |",
+            hc.cluster_count_a, hc.cluster_count_b, hc.cluster_count_delta
+        );
+        let _ = writeln!(
+            out,
+            "| hitch_ticks_50ms | {} | {} | {:+} |",
+            hc.hitch_ticks_50ms_a, hc.hitch_ticks_50ms_b, hc.hitch_ticks_50ms_delta
+        );
+        let _ = writeln!(
+            out,
+            "| hitch_ticks_100ms | {} | {} | {:+} |",
+            hc.hitch_ticks_100ms_a, hc.hitch_ticks_100ms_b, hc.hitch_ticks_100ms_delta
         );
     }
 
@@ -506,7 +641,7 @@ pub fn format_diff_markdown(diff: &DiffReport) -> String {
                 m.med_a,
                 m.med_b,
                 m.med_delta,
-                fmt_opt_pct(m.med_pct),
+                OptPct(m.med_pct),
                 m.p90_a,
                 m.p90_b,
                 m.p90_delta,
@@ -525,10 +660,24 @@ pub fn format_diff_markdown(diff: &DiffReport) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "## Unmatched Channels");
         if !diff.only_in_a.is_empty() {
-            let _ = writeln!(out, "- **Only in A (`{la}`)**: {}", diff.only_in_a.join(", "));
+            let _ = write!(out, "- **Only in A (`{la}`)**: ");
+            for (i, k) in diff.only_in_a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(k);
+            }
+            out.push('\n');
         }
         if !diff.only_in_b.is_empty() {
-            let _ = writeln!(out, "- **Only in B (`{lb}`)**: {}", diff.only_in_b.join(", "));
+            let _ = write!(out, "- **Only in B (`{lb}`)**: ");
+            for (i, k) in diff.only_in_b.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(k);
+            }
+            out.push('\n');
         }
     }
 
@@ -860,5 +1009,157 @@ mod tests {
         assert!(md.contains("| hitches_100ms | 0 | 2 | +2 | - |"));
         assert!(md.contains("## Metrics"));
         assert!(md.contains("| card_used_mb | 4500.0 | 4085.0 | -415.0 | -9.2% | 4600.0 | 4150.0 | -450.0 | 4700.0 | 4200.0 | -500.0 |"));
+    }
+
+    #[test]
+    fn build_diff_compares_hitch_clusters_and_renders_markdown() {
+        use crate::storage::analyze::{HitchCluster, HitchSummary};
+
+        let mut a = make_base_summary("a_hc");
+        a.metrics.clear();
+        a.hitch_summary = Some(HitchSummary {
+            hitch_ticks_50ms: 8,
+            hitch_ticks_100ms: 3,
+            cluster_count: 3,
+            top_clusters: vec![HitchCluster {
+                start_s: 1.0,
+                end_s: 1.4,
+                duration_s: 0.4,
+                ticks: 4,
+                peak_ms: 140.0,
+                avg_fps: 25.0,
+                gpu_util_min: 15,
+                gpu_util_max: 20,
+            }],
+        });
+
+        let mut b = make_base_summary("b_hc");
+        b.metrics.clear();
+        b.hitch_summary = Some(HitchSummary {
+            hitch_ticks_50ms: 2,
+            hitch_ticks_100ms: 0,
+            cluster_count: 1,
+            top_clusters: vec![HitchCluster {
+                start_s: 4.0,
+                end_s: 4.1,
+                duration_s: 0.1,
+                ticks: 2,
+                peak_ms: 62.0,
+                avg_fps: 45.0,
+                gpu_util_min: 90,
+                gpu_util_max: 95,
+            }],
+        });
+
+        let diff = build_diff(&a, &b, "a|old.vmon", "b|new.vmon");
+        assert_eq!(
+            diff.hitch_clusters_diff,
+            Some(HitchClustersDiff {
+                cluster_count_a: 3,
+                cluster_count_b: 1,
+                cluster_count_delta: -2,
+                hitch_ticks_50ms_a: 8,
+                hitch_ticks_50ms_b: 2,
+                hitch_ticks_50ms_delta: -6,
+                hitch_ticks_100ms_a: 3,
+                hitch_ticks_100ms_b: 0,
+                hitch_ticks_100ms_delta: -3,
+            })
+        );
+        assert!(diff.verdict.contains(&"hitch_clusters -2 (improved)".to_string()));
+
+        let md = format_diff_markdown(&diff);
+        assert!(md.contains("# IVmon A/B Diff: `a/old.vmon` vs `b/new.vmon`"));
+        assert!(md.contains("## Hitch Clusters"));
+        assert!(md.contains("| cluster_count | 3 | 1 | -2 |"));
+        assert!(md.contains("| hitch_ticks_50ms | 8 | 2 | -6 |"));
+        assert!(md.contains("| hitch_ticks_100ms | 3 | 0 | -3 |"));
+    }
+
+    #[test]
+    fn build_diff_filters_subthreshold_noise_without_false_regressions() {
+        let mut a = make_base_summary("a_noise");
+        a.fps = Some(FpsSessionSummary {
+            fps_avg: 240.0,
+            fps_med: 240.0,
+            fps_p10: 220.0,
+            fps_1pct_low: 200.0,
+            fps_0_1pct_low: 180.0,
+            frametime_ms_p99: 5.0,
+            hitches_50ms: 0,
+            hitches_100ms: 0,
+            ..Default::default()
+        });
+        a.metrics.clear();
+        // Small baseline with huge relative pct but negligible abs delta
+        a.metrics.insert(
+            "target_cpu_pct".to_string(),
+            MetricStats { min: 0.1, p10: 0.1, med: 0.1, avg: 0.1, p90: 0.2, max: 0.3 },
+        );
+        // Large baseline with >= min_abs delta (35 MB) but tiny relative pct (0.4%)
+        a.metrics.insert(
+            "card_used_mb".to_string(),
+            MetricStats { min: 8000.0, p10: 8000.0, med: 8000.0, avg: 8000.0, p90: 8050.0, max: 8100.0 },
+        );
+        // Temp: 40C -> 42C (+5.0% pct, +2.0C < 3.0C min_abs)
+        a.metrics.insert(
+            "temp_c".to_string(),
+            MetricStats { min: 40.0, p10: 40.0, med: 40.0, avg: 40.0, p90: 41.0, max: 42.0 },
+        );
+
+        let mut b = make_base_summary("b_noise");
+        b.fps = Some(FpsSessionSummary {
+            fps_avg: 241.5, // +1.5 fps abs, +0.6% < 2.0%
+            fps_med: 241.2,
+            fps_p10: 221.0,
+            fps_1pct_low: 201.0,
+            fps_0_1pct_low: 180.5,
+            frametime_ms_p99: 5.1, // +2.0%, +0.1ms < 1.0ms
+            hitches_50ms: 0,
+            hitches_100ms: 0,
+            ..Default::default()
+        });
+        b.metrics.clear();
+        b.metrics.insert(
+            "target_cpu_pct".to_string(),
+            MetricStats { min: 0.1, p10: 0.1, med: 0.2, avg: 0.2, p90: 0.3, max: 0.4 },
+        );
+        b.metrics.insert(
+            "card_used_mb".to_string(),
+            MetricStats { min: 8000.0, p10: 8000.0, med: 8035.0, avg: 8035.0, p90: 8060.0, max: 8110.0 },
+        );
+        b.metrics.insert(
+            "temp_c".to_string(),
+            MetricStats { min: 40.0, p10: 40.0, med: 42.0, avg: 42.0, p90: 42.0, max: 43.0 },
+        );
+
+        let diff = build_diff(&a, &b, "run_a.vmon", "run_b.vmon");
+        assert_eq!(diff.verdict, vec!["no significant change".to_string()]);
+    }
+
+    #[test]
+    fn build_diff_handles_empty_single_sample_and_nan_safe_json() {
+        let mut zero_a = make_base_summary("zero_a");
+        zero_a.samples = 0;
+        zero_a.duration_s = 0.0;
+        zero_a.metrics.clear();
+
+        let mut one_b = make_base_summary("one_b");
+        one_b.samples = 1;
+        one_b.duration_s = 0.0;
+        one_b.metrics.insert(
+            "card_used_mb".to_string(),
+            MetricStats { min: 0.0, p10: 0.0, med: 0.0, avg: 0.0, p90: 0.0, max: 0.0 },
+        );
+
+        let diff = build_diff(&zero_a, &one_b, "empty.vmon", "one.vmon");
+        let json = serde_json::to_string_pretty(&diff).unwrap();
+        assert!(!json.contains("NaN"));
+        assert!(!json.contains("-0.0"));
+
+        // Non-finite input values must sanitize cleanly via round1/pct_change
+        assert_eq!(round1(f64::NAN), 0.0);
+        assert_eq!(round1(f64::INFINITY), 0.0);
+        assert_eq!(pct_change(f64::NAN, 10.0), None);
     }
 }

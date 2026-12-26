@@ -93,6 +93,30 @@ pub struct VmonData {
     pub file_bytes: u64,
 }
 
+#[inline(always)]
+fn le_u16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+#[inline(always)]
+fn le_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[inline(always)]
+fn le_u64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
+    ])
+}
+
 #[inline]
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
@@ -144,7 +168,7 @@ fn zigzag_enc(d: i64) -> u64 {
     ((d << 1) ^ (d >> 63)) as u64
 }
 
-#[inline]
+#[inline(always)]
 fn zigzag_dec(u: u64) -> i64 {
     ((u >> 1) as i64) ^ (-((u & 1) as i64))
 }
@@ -164,15 +188,17 @@ fn decode_column_into(data: &[u8], pos: &mut usize, n: usize, out: &mut Vec<u32>
     if out.capacity() < n {
         out.reserve(n - out.capacity());
     }
+    let mut p = *pos;
     let mut prev: i64 = 0;
     for _ in 0..n {
-        let Some(zz) = decode_varint(data, pos) else {
+        let Some(zz) = decode_varint(data, &mut p) else {
             return false;
         };
-        let v = prev + zigzag_dec(zz);
+        let v = prev.saturating_add(zigzag_dec(zz));
         prev = v;
         out.push(v.max(0) as u32);
     }
+    *pos = p;
     true
 }
 
@@ -183,21 +209,51 @@ fn decode_column_apply<F: FnMut(&mut Sample, u32)>(
     block: &mut [Sample],
     mut setter: F,
 ) -> bool {
+    let mut p = *pos;
     let mut prev: i64 = 0;
     for s in block.iter_mut() {
-        let Some(zz) = decode_varint(data, pos) else {
+        let Some(zz) = decode_varint(data, &mut p) else {
             return false;
         };
-        let v = prev + zigzag_dec(zz);
+        let v = prev.saturating_add(zigzag_dec(zz));
         prev = v;
         setter(s, v.max(0) as u32);
     }
+    *pos = p;
     true
+}
+
+#[inline]
+pub(crate) fn active_column_count(channel_mask: u32) -> usize {
+    let mut cols = 1usize; // dt_ms
+    if channel_mask & CH_GPU != 0 {
+        cols += 6;
+    }
+    if channel_mask & CH_GPU_EXT != 0 {
+        cols += 3;
+    }
+    if channel_mask & CH_VRAM_PROC != 0 {
+        cols += 5;
+    }
+    if channel_mask & CH_RAM != 0 {
+        cols += 4;
+    }
+    if channel_mask & CH_CPU != 0 {
+        cols += 1;
+    }
+    if channel_mask & CH_FPS != 0 {
+        cols += 4;
+    }
+    cols
 }
 
 /// Encode a slice of samples into columnar delta + zigzag-varint bytes (also used by `bench`).
 pub fn encode_samples_columnar(samples: &[Sample], channel_mask: u32, out: &mut Vec<u8>) {
     out.clear();
+    let min_bytes = samples.len().saturating_mul(active_column_count(channel_mask));
+    if out.capacity() < min_bytes {
+        out.reserve(min_bytes - out.capacity());
+    }
     let m = channel_mask;
     encode_column(samples, |s| s.dt_ms, out);
     if m & CH_GPU != 0 {
@@ -279,6 +335,7 @@ pub struct VmonWriter {
     cur_t_ms: u64,
     block_index: Vec<BlockIndexEntry>,
     finished: bool,
+    write_failed: bool,
     pub blocks_written: usize,
     pub total_samples: usize,
     pub total_events: usize,
@@ -301,6 +358,12 @@ impl VmonWriter {
 
         let meta_bytes = serde_json::to_vec(meta)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        if meta_bytes.len() > MAX_META_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("meta_len {} exceeds {MAX_META_LEN} byte limit", meta_bytes.len()),
+            ));
+        }
 
         writer.write_all(MAGIC)?;
         writer.write_all(&[FORMAT_VERSION, 0u8])?;
@@ -325,6 +388,7 @@ impl VmonWriter {
             cur_t_ms: 0,
             block_index: Vec::new(),
             finished: false,
+            write_failed: false,
             blocks_written: 0,
             total_samples: 0,
             total_events: 0,
@@ -347,20 +411,27 @@ impl VmonWriter {
 
         let file_offset = self.bytes_written;
         let start_t_ms = (self.cur_t_ms + samples[0].dt_ms as u64).min(u32::MAX as u64) as u32;
+        let mut next_t_ms = self.cur_t_ms;
         for s in samples {
-            self.cur_t_ms += s.dt_ms as u64;
+            next_t_ms = next_t_ms.saturating_add(s.dt_ms as u64);
         }
-        let end_t_ms = self.cur_t_ms.min(u32::MAX as u64) as u32;
+        let end_t_ms = next_t_ms.min(u32::MAX as u64) as u32;
 
         let payload_len = (8 + comp_len) as u32;
-        self.writer.write_all(&[TAG_SAMPLE_BLOCK])?;
-        self.writer.write_all(&payload_len.to_le_bytes())?;
-        self.writer.write_all(&(samples.len() as u32).to_le_bytes())?;
-        self.writer
-            .write_all(&(self.raw_scratch.len() as u32).to_le_bytes())?;
-        self.writer.write_all(&self.comp_scratch[..comp_len])?;
-        self.writer.flush()?;
+        if let Err(e) = (|| -> std::io::Result<()> {
+            self.writer.write_all(&[TAG_SAMPLE_BLOCK])?;
+            self.writer.write_all(&payload_len.to_le_bytes())?;
+            self.writer.write_all(&(samples.len() as u32).to_le_bytes())?;
+            self.writer
+                .write_all(&(self.raw_scratch.len() as u32).to_le_bytes())?;
+            self.writer.write_all(&self.comp_scratch[..comp_len])?;
+            self.writer.flush()
+        })() {
+            self.write_failed = true;
+            return Err(e);
+        }
 
+        self.cur_t_ms = next_t_ms;
         self.bytes_written += 5 + payload_len as u64;
         self.block_index.push(BlockIndexEntry {
             file_offset,
@@ -401,12 +472,17 @@ impl VmonWriter {
             .compress_to_buffer(&self.raw_scratch, &mut self.comp_scratch)?;
 
         let payload_len = (4 + comp_len) as u32;
-        self.writer.write_all(&[TAG_EVENT_BLOCK])?;
-        self.writer.write_all(&payload_len.to_le_bytes())?;
-        self.writer
-            .write_all(&(self.raw_scratch.len() as u32).to_le_bytes())?;
-        self.writer.write_all(&self.comp_scratch[..comp_len])?;
-        self.writer.flush()?;
+        if let Err(e) = (|| -> std::io::Result<()> {
+            self.writer.write_all(&[TAG_EVENT_BLOCK])?;
+            self.writer.write_all(&payload_len.to_le_bytes())?;
+            self.writer
+                .write_all(&(self.raw_scratch.len() as u32).to_le_bytes())?;
+            self.writer.write_all(&self.comp_scratch[..comp_len])?;
+            self.writer.flush()
+        })() {
+            self.write_failed = true;
+            return Err(e);
+        }
 
         self.bytes_written += 5 + payload_len as u64;
         self.total_events += events.len();
@@ -423,6 +499,12 @@ impl VmonWriter {
             return Ok(());
         }
         self.finished = true;
+        if self.write_failed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "skipping VIDX footer after prior write error",
+            ));
+        }
 
         let idx_offset = self.bytes_written;
         let entry_count = self.block_index.len() as u32;
@@ -460,6 +542,7 @@ pub struct VmonStreamReader {
     channel_mask: u32,
     meta: VmonMeta,
     file_bytes: u64,
+    is_regular_file: bool,
     #[allow(dead_code)]
     header_end: u64,
     index: Option<Vec<BlockIndexEntry>>,
@@ -474,8 +557,11 @@ pub struct VmonStreamReader {
 impl VmonStreamReader {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let file = File::open(path)?;
-        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let (is_regular_file, file_bytes) = file
+            .metadata()
+            .map(|m| (m.is_file(), m.len()))
+            .unwrap_or((false, 0));
+        let mut reader = BufReader::with_capacity(128 * 1024, file);
 
         let mut hdr = [0u8; 16];
         reader.read_exact(&mut hdr)?;
@@ -492,12 +578,18 @@ impl VmonStreamReader {
                 format!("unsupported VMON version: {version}"),
             ));
         }
-        let channel_mask = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        let meta_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let channel_mask = le_u32(&hdr, 8);
+        let meta_len = le_u32(&hdr, 12) as usize;
         if meta_len > MAX_META_LEN {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("meta_len {meta_len} exceeds {MAX_META_LEN} byte limit"),
+            ));
+        }
+        if is_regular_file && 16u64.saturating_add(meta_len as u64) > file_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated VMON metadata header",
             ));
         }
         let mut meta_buf = vec![0u8; meta_len];
@@ -518,6 +610,7 @@ impl VmonStreamReader {
             channel_mask,
             meta,
             file_bytes,
+            is_regular_file,
             header_end,
             index,
             decompressor,
@@ -543,40 +636,45 @@ impl VmonStreamReader {
         if reader.seek(SeekFrom::Start(file_bytes - 12)).is_ok() {
             let mut tail = [0u8; 12];
             if reader.read_exact(&mut tail).is_ok() && &tail[8..12] == INDEX_FOOTER_MAGIC {
-                let idx_offset = u64::from_le_bytes(tail[0..8].try_into().unwrap());
+                let idx_offset = le_u64(&tail, 0);
                 if idx_offset >= header_end
                     && idx_offset + 21 <= file_bytes
                     && reader.seek(SeekFrom::Start(idx_offset)).is_ok()
                 {
                     let mut tag_len = [0u8; 5];
                     if reader.read_exact(&mut tag_len).is_ok() && tag_len[0] == TAG_BLOCK_INDEX {
-                        let payload_len =
-                            u32::from_le_bytes(tag_len[1..5].try_into().unwrap()) as usize;
+                        let payload_len = le_u32(&tag_len, 1) as usize;
                         if payload_len >= 16
                             && payload_len <= MAX_PAYLOAD_LEN
                             && idx_offset + 5 + payload_len as u64 == file_bytes
                         {
                             let mut buf = vec![0u8; payload_len];
                             if reader.read_exact(&mut buf).is_ok() {
-                                let count =
-                                    u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+                                let count = le_u32(&buf, 0) as usize;
                                 if 4 + count.saturating_mul(20) + 12 == payload_len {
                                     let mut entries = Vec::with_capacity(count);
                                     let mut pos = 4usize;
-                                    for _ in 0..count {
-                                        let file_offset = u64::from_le_bytes(
-                                            buf[pos..pos + 8].try_into().unwrap(),
-                                        );
-                                        let start_t_ms = u32::from_le_bytes(
-                                            buf[pos + 8..pos + 12].try_into().unwrap(),
-                                        );
-                                        let end_t_ms = u32::from_le_bytes(
-                                            buf[pos + 12..pos + 16].try_into().unwrap(),
-                                        );
-                                        let bcount = u32::from_le_bytes(
-                                            buf[pos + 16..pos + 20].try_into().unwrap(),
-                                        );
+                                    let mut valid = true;
+                                    let mut prev_offset = 0u64;
+                                    let mut prev_end_t = 0u32;
+                                    for i in 0..count {
+                                        let file_offset = le_u64(&buf, pos);
+                                        let start_t_ms = le_u32(&buf, pos + 8);
+                                        let end_t_ms = le_u32(&buf, pos + 12);
+                                        let bcount = le_u32(&buf, pos + 16);
                                         pos += 20;
+                                        if file_offset < header_end
+                                            || file_offset >= idx_offset
+                                            || (i > 0 && file_offset <= prev_offset)
+                                            || start_t_ms > end_t_ms
+                                            || end_t_ms < prev_end_t
+                                            || bcount as usize > MAX_RAW_LEN
+                                        {
+                                            valid = false;
+                                            break;
+                                        }
+                                        prev_offset = file_offset;
+                                        prev_end_t = end_t_ms;
                                         entries.push(BlockIndexEntry {
                                             file_offset,
                                             start_t_ms,
@@ -584,7 +682,9 @@ impl VmonStreamReader {
                                             count: bcount,
                                         });
                                     }
-                                    parsed = Some(entries);
+                                    if valid {
+                                        parsed = Some(entries);
+                                    }
                                 }
                             }
                         }
@@ -676,7 +776,7 @@ impl VmonStreamReader {
             Err(e) => return Err(e),
         }
         let tag = tag_len[0];
-        let payload_len = u32::from_le_bytes(tag_len[1..5].try_into().unwrap()) as usize;
+        let payload_len = le_u32(&tag_len, 1) as usize;
         if payload_len > MAX_PAYLOAD_LEN {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -708,6 +808,13 @@ impl VmonStreamReader {
                 format!("block payload_len {payload_len} exceeds {MAX_PAYLOAD_LEN} byte limit"),
             ));
         }
+        if self.is_regular_file && payload_len > 64 * 1024 {
+            let pos = self.reader.stream_position()?;
+            if pos.saturating_add(payload_len as u64) > self.file_bytes {
+                self.eof_or_truncated = true;
+                return Ok(false);
+            }
+        }
         self.payload_buf.resize(payload_len, 0);
         match self.reader.read_exact(&mut self.payload_buf) {
             Ok(()) => Ok(true),
@@ -726,12 +833,25 @@ impl VmonStreamReader {
                 format!("block raw_len {raw_len} exceeds {MAX_RAW_LEN} byte limit"),
             ));
         }
+        if self.payload_buf.len() <= header_bytes {
+            self.eof_or_truncated = true;
+            return Ok(usize::MAX);
+        }
+        let comp = &self.payload_buf[header_bytes..];
+        if raw_len > 128 * 1024 {
+            if let Ok(Some(content_size)) = zstd::zstd_safe::get_frame_content_size(comp) {
+                if content_size > MAX_RAW_LEN as u64 || content_size > raw_len as u64 {
+                    self.eof_or_truncated = true;
+                    return Ok(usize::MAX);
+                }
+            }
+        }
         if self.raw_buf.len() < raw_len {
             self.raw_buf.resize(raw_len, 0);
         }
         match self
             .decompressor
-            .decompress_to_buffer(&self.payload_buf[header_bytes..], &mut self.raw_buf[..raw_len])
+            .decompress_to_buffer(comp, &mut self.raw_buf[..raw_len])
         {
             Ok(written) => Ok(written),
             Err(_) => {
@@ -745,13 +865,13 @@ impl VmonStreamReader {
     /// Returns `Ok(false)` on truncated/corrupt zstd payload (crash recovery).
     #[allow(dead_code)]
     pub fn decode_sample_block_append(&mut self, out: &mut Vec<Sample>) -> std::io::Result<bool> {
-        self.decode_sample_block_inner(None, out)
+        self.decode_sample_block_inner(None, out).map(|(_, ok)| ok)
     }
 
     /// Clear `out` and decode the currently loaded `TAG_SAMPLE_BLOCK` payload into `out`.
     pub fn decode_sample_block_into(&mut self, out: &mut Vec<Sample>) -> std::io::Result<bool> {
         out.clear();
-        self.decode_sample_block_inner(None, out)
+        self.decode_sample_block_inner(None, out).map(|(_, ok)| ok)
     }
 
     /// Clear `out` and decode the currently loaded `TAG_SAMPLE_BLOCK` payload only if its
@@ -762,6 +882,17 @@ impl VmonStreamReader {
         out: &mut Vec<Sample>,
     ) -> std::io::Result<bool> {
         out.clear();
+        self.decode_sample_block_inner(Some(min_t_ms), out).map(|(_, ok)| ok)
+    }
+
+    /// Variant of `decode_sample_block_if_reaches` that also returns the block's sample count `n`
+    /// even when the block falls completely before `min_t_ms` and is skipped without full column decode.
+    pub fn decode_sample_block_if_reaches_counted(
+        &mut self,
+        min_t_ms: u64,
+        out: &mut Vec<Sample>,
+    ) -> std::io::Result<(usize, bool)> {
+        out.clear();
         self.decode_sample_block_inner(Some(min_t_ms), out)
     }
 
@@ -769,11 +900,13 @@ impl VmonStreamReader {
     /// advancing `cur_t_ms` and returning `(sample_count, true)` (or `(0, false)` if truncated).
     pub fn skip_sample_block_dt_only(&mut self) -> std::io::Result<(usize, bool)> {
         if self.payload_buf.len() < 8 {
+            self.eof_or_truncated = true;
             return Ok((0, false));
         }
-        let n = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
-        let raw_len = u32::from_le_bytes(self.payload_buf[4..8].try_into().unwrap()) as usize;
-        if raw_len > MAX_RAW_LEN || n > raw_len {
+        let n = le_u32(&self.payload_buf, 0) as usize;
+        let raw_len = le_u32(&self.payload_buf, 4) as usize;
+        let min_raw = n.saturating_mul(active_column_count(self.channel_mask));
+        if raw_len > MAX_RAW_LEN || min_raw > raw_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid sample block header bounds",
@@ -790,7 +923,7 @@ impl VmonStreamReader {
             return Ok((0, false));
         }
         for &dt in &self.col_buf {
-            self.cur_t_ms += dt as u64;
+            self.cur_t_ms = self.cur_t_ms.saturating_add(dt as u64);
         }
         Ok((n, true))
     }
@@ -799,13 +932,15 @@ impl VmonStreamReader {
         &mut self,
         min_t_ms: Option<u64>,
         out: &mut Vec<Sample>,
-    ) -> std::io::Result<bool> {
+    ) -> std::io::Result<(usize, bool)> {
         if self.payload_buf.len() < 8 {
-            return Ok(false);
+            self.eof_or_truncated = true;
+            return Ok((0, false));
         }
-        let n = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
-        let raw_len = u32::from_le_bytes(self.payload_buf[4..8].try_into().unwrap()) as usize;
-        if raw_len > MAX_RAW_LEN || n > raw_len {
+        let n = le_u32(&self.payload_buf, 0) as usize;
+        let raw_len = le_u32(&self.payload_buf, 4) as usize;
+        let min_raw = n.saturating_mul(active_column_count(self.channel_mask));
+        if raw_len > MAX_RAW_LEN || min_raw > raw_len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid sample block header bounds",
@@ -813,48 +948,45 @@ impl VmonStreamReader {
         }
         let written = self.decompress_payload_into_raw(8, raw_len)?;
         if written == usize::MAX {
-            return Ok(false);
+            return Ok((0, false));
         }
         let raw = &self.raw_buf[..written];
         let mut pos = 0usize;
         if !decode_column_into(raw, &mut pos, n, &mut self.col_buf) {
             self.eof_or_truncated = true;
-            return Ok(false);
+            return Ok((0, false));
         }
 
         if let Some(min_ms) = min_t_ms {
             let sum_dt: u64 = self.col_buf.iter().map(|&dt| dt as u64).sum();
-            if self.cur_t_ms + sum_dt < min_ms {
-                self.cur_t_ms += sum_dt;
-                return Ok(true);
+            if self.cur_t_ms.saturating_add(sum_dt) < min_ms {
+                self.cur_t_ms = self.cur_t_ms.saturating_add(sum_dt);
+                return Ok((n, true));
             }
         }
 
         let base_idx = out.len();
-        out.reserve(n);
-        for &dt in &self.col_buf {
-            self.cur_t_ms += dt as u64;
-            out.push(Sample {
-                t_ms: self.cur_t_ms,
-                dt_ms: dt,
-                ..Default::default()
-            });
-        }
+        out.resize(base_idx + n, Sample::default());
         let block = &mut out[base_idx..];
+        for (s, &dt) in block.iter_mut().zip(&self.col_buf) {
+            self.cur_t_ms = self.cur_t_ms.saturating_add(dt as u64);
+            s.t_ms = self.cur_t_ms;
+            s.dt_ms = dt;
+        }
 
         macro_rules! read_col {
             ($field:ident) => {
                 if !decode_column_apply(raw, &mut pos, block, |s, v| s.$field = v) {
                     out.truncate(base_idx);
                     self.eof_or_truncated = true;
-                    return Ok(false);
+                    return Ok((0, false));
                 }
             };
             ($field:ident as $ty:ty) => {
                 if !decode_column_apply(raw, &mut pos, block, |s, v| s.$field = v as $ty) {
                     out.truncate(base_idx);
                     self.eof_or_truncated = true;
-                    return Ok(false);
+                    return Ok((0, false));
                 }
             };
         }
@@ -896,7 +1028,7 @@ impl VmonStreamReader {
             read_col!(present_count as u16);
         }
 
-        Ok(true)
+        Ok((n, true))
     }
 
     pub fn decode_event_block_into<E: Extend<EventRecord>>(
@@ -904,9 +1036,10 @@ impl VmonStreamReader {
         out: &mut E,
     ) -> std::io::Result<bool> {
         if self.payload_buf.len() < 4 {
-            return Ok(true);
+            self.eof_or_truncated = true;
+            return Ok(false);
         }
-        let raw_len = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
+        let raw_len = le_u32(&self.payload_buf, 0) as usize;
         let written = self.decompress_payload_into_raw(4, raw_len)?;
         if written == usize::MAX {
             return Ok(false);
@@ -915,27 +1048,27 @@ impl VmonStreamReader {
         if raw.len() < 4 {
             return Ok(true);
         }
-        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        let count = le_u32(raw, 0) as usize;
         let mut pos = 4usize;
         for _ in 0..count {
             if pos + 10 > raw.len() {
                 break;
             }
-            let t_ms = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+            let t_ms = le_u64(raw, pos);
             pos += 8;
-            let klen = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            let klen = le_u16(raw, pos) as usize;
             pos += 2;
             if pos + klen + 2 > raw.len() {
                 break;
             }
-            let kind = String::from_utf8_lossy(&raw[pos..pos + klen]).to_string();
+            let kind = String::from_utf8_lossy(&raw[pos..pos + klen]).into_owned();
             pos += klen;
-            let dlen = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+            let dlen = le_u16(raw, pos) as usize;
             pos += 2;
             if pos + dlen > raw.len() {
                 break;
             }
-            let data = String::from_utf8_lossy(&raw[pos..pos + dlen]).to_string();
+            let data = String::from_utf8_lossy(&raw[pos..pos + dlen]).into_owned();
             pos += dlen;
             out.extend(std::iter::once(EventRecord { t_ms, kind, data }));
         }
@@ -944,9 +1077,10 @@ impl VmonStreamReader {
 
     pub fn count_event_block(&mut self) -> std::io::Result<(usize, bool)> {
         if self.payload_buf.len() < 4 {
-            return Ok((0, true));
+            self.eof_or_truncated = true;
+            return Ok((0, false));
         }
-        let raw_len = u32::from_le_bytes(self.payload_buf[0..4].try_into().unwrap()) as usize;
+        let raw_len = le_u32(&self.payload_buf, 0) as usize;
         let written = self.decompress_payload_into_raw(4, raw_len)?;
         if written == usize::MAX {
             return Ok((0, false));
@@ -955,8 +1089,29 @@ impl VmonStreamReader {
         if raw.len() < 4 {
             return Ok((0, true));
         }
-        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-        Ok((count, true))
+        let declared = le_u32(raw, 0) as usize;
+        let mut pos = 4usize;
+        let mut valid = 0usize;
+        for _ in 0..declared {
+            if pos + 10 > raw.len() {
+                break;
+            }
+            pos += 8;
+            let klen = le_u16(raw, pos) as usize;
+            pos += 2;
+            if pos + klen + 2 > raw.len() {
+                break;
+            }
+            pos += klen;
+            let dlen = le_u16(raw, pos) as usize;
+            pos += 2;
+            if pos + dlen > raw.len() {
+                break;
+            }
+            pos += dlen;
+            valid += 1;
+        }
+        Ok((valid, true))
     }
 }
 
@@ -967,7 +1122,9 @@ pub fn inspect_vmon_streaming(path: &Path) -> std::io::Result<VmonInspectInfo> {
 
     if let Some(idx) = r.block_index() {
         let block_count = idx.len();
-        let sample_count: usize = idx.iter().map(|e| e.count as usize).sum();
+        let sample_count: usize = idx
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.count as usize));
         let duration_ms = idx.last().map(|e| e.end_t_ms).unwrap_or(0);
         let mut event_count = 0usize;
 
@@ -1147,7 +1304,7 @@ mod tests {
         };
 
         // 1. With CH_FPS enabled
-        let p_fps = dir.join("ivmon_test_ch_fps.vmon");
+        let p_fps = dir.join(format!("ivmon_test_ch_fps_{}.vmon", std::process::id()));
         {
             let mut w = VmonWriter::create(&p_fps, CH_GPU | CH_FPS, &meta, 3).unwrap();
             w.write_sample_block(&[sample]).unwrap();
@@ -1161,7 +1318,7 @@ mod tests {
         let _ = std::fs::remove_file(&p_fps);
 
         // 2. Without CH_FPS (v0.1.0 compatibility)
-        let p_nofps = dir.join("ivmon_test_no_fps.vmon");
+        let p_nofps = dir.join(format!("ivmon_test_no_fps_{}.vmon", std::process::id()));
         {
             let mut w = VmonWriter::create(&p_nofps, CH_GPU, &meta, 3).unwrap();
             w.write_sample_block(&[sample]).unwrap();
@@ -1193,7 +1350,7 @@ mod tests {
             zstd_level: 3,
         };
 
-        let p = dir.join("ivmon_test_index_stream.vmon");
+        let p = dir.join(format!("ivmon_test_index_stream_{}.vmon", std::process::id()));
         {
             let mut w = VmonWriter::create(&p, CH_GPU, &meta, 3).unwrap();
             let b1: Vec<Sample> = (1..=5)
@@ -1259,5 +1416,267 @@ mod tests {
             assert_eq!(decode_varint(&buf, &mut pos), Some(v));
         }
         assert_eq!(pos, buf.len());
+    }
+
+    fn test_meta() -> VmonMeta {
+        VmonMeta {
+            tool_version: "0.3.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: "2026-12-26 12:00:00.000".to_string(),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game.exe".to_string()),
+            target_pid: Some(42),
+            gpu_name: Some("RTX 4090".to_string()),
+            card_total_mb: 24576,
+            luid: None,
+            zstd_level: 3,
+        }
+    }
+
+    fn test_tmp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("ivmon_codec_{}_{name}", std::process::id()))
+    }
+
+    #[test]
+    fn empty_recording_with_and_without_index_cleanly_handled() {
+        let meta = test_meta();
+        let p = test_tmp_path("empty.vmon");
+        {
+            let w = VmonWriter::create(&p, CH_ALL, &meta, 3).unwrap();
+            w.finish().unwrap();
+        }
+        let info = inspect_vmon_streaming(&p).unwrap();
+        assert_eq!(info.sample_count, 0);
+        assert_eq!(info.event_count, 0);
+        assert_eq!(info.block_count, 0);
+        assert_eq!(info.duration_ms, 0);
+
+        let data = read_vmon(&p).unwrap();
+        assert!(data.samples.is_empty());
+        assert!(data.events.is_empty());
+
+        // Strip trailing empty TAG_BLOCK_INDEX (21 bytes) to simulate unindexed empty file
+        let bytes = std::fs::read(&p).unwrap();
+        assert!(bytes.len() > 21);
+        std::fs::write(&p, &bytes[..bytes.len() - 21]).unwrap();
+        let sr = VmonStreamReader::open(&p).unwrap();
+        assert!(sr.block_index().is_none());
+        let info2 = inspect_vmon_streaming(&p).unwrap();
+        assert_eq!(info2.sample_count, 0);
+        assert_eq!(info2.duration_ms, 0);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn varint_saturating_and_overlong_safety() {
+        // 11 bytes with continuation bit set should fail cleanly without shift overflow
+        let overlong = [0x80u8; 11];
+        let mut pos = 0usize;
+        assert_eq!(decode_varint(&overlong, &mut pos), None);
+
+        // Extreme zigzag u64::MAX must saturate cleanly without arithmetic overflow panic
+        let mut extreme = Vec::new();
+        encode_varint(u64::MAX, &mut extreme);
+        encode_varint(u64::MAX, &mut extreme);
+        let mut col = Vec::new();
+        let mut p = 0usize;
+        assert!(decode_column_into(&extreme, &mut p, 2, &mut col));
+        assert_eq!(col.len(), 2);
+    }
+
+    #[test]
+    fn corrupt_and_truncated_vmon_never_panics_or_ooms() {
+        let meta = test_meta();
+
+        // 1. Empty 0-byte & short truncated header
+        let p_zero = test_tmp_path("zero.vmon");
+        std::fs::write(&p_zero, &[]).unwrap();
+        assert!(VmonStreamReader::open(&p_zero).is_err());
+        std::fs::write(&p_zero, b"VMON").unwrap();
+        assert!(VmonStreamReader::open(&p_zero).is_err());
+
+        // 2. Bad magic and bad version
+        let mut bad_magic = [0u8; 16];
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        std::fs::write(&p_zero, &bad_magic).unwrap();
+        assert!(VmonStreamReader::open(&p_zero).is_err());
+
+        bad_magic[0..4].copy_from_slice(MAGIC);
+        bad_magic[4] = 99;
+        std::fs::write(&p_zero, &bad_magic).unwrap();
+        assert!(VmonStreamReader::open(&p_zero).is_err());
+
+        // 3. Forged huge meta_len (16 MB) on 24-byte file must fail fast without 16 MB alloc
+        let mut huge_meta = [0u8; 24];
+        huge_meta[0..4].copy_from_slice(MAGIC);
+        huge_meta[4] = FORMAT_VERSION;
+        huge_meta[12..16].copy_from_slice(&(MAX_META_LEN as u32).to_le_bytes());
+        std::fs::write(&p_zero, &huge_meta).unwrap();
+        let err = VmonStreamReader::open(&p_zero).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let _ = std::fs::remove_file(&p_zero);
+
+        // 4. Crash recovery: block 1 intact, block 2 truncated mid-payload
+        let p_trunc = test_tmp_path("trunc_mid.vmon");
+        let b1 = vec![
+            Sample { t_ms: 100, dt_ms: 100, card_used_mb: 1111, ..Default::default() },
+            Sample { t_ms: 200, dt_ms: 100, card_used_mb: 2222, ..Default::default() },
+        ];
+        let b2 = vec![
+            Sample { t_ms: 300, dt_ms: 100, card_used_mb: 3333, ..Default::default() },
+        ];
+        let after_b1_bytes: usize;
+        {
+            let mut w = VmonWriter::create(&p_trunc, CH_GPU, &meta, 3).unwrap();
+            w.write_sample_block(&b1).unwrap();
+            after_b1_bytes = w.bytes_written as usize;
+            w.write_sample_block(&b2).unwrap();
+            w.finish().unwrap();
+        }
+        let mut raw = std::fs::read(&p_trunc).unwrap();
+        assert!(raw.len() > after_b1_bytes + 10);
+        // Truncate inside block 2 payload
+        raw.truncate(after_b1_bytes + 10);
+        std::fs::write(&p_trunc, &raw).unwrap();
+        let recovered = read_vmon(&p_trunc).unwrap();
+        assert_eq!(recovered.samples.len(), 2);
+        assert_eq!(recovered.samples[1].card_used_mb, 2222);
+
+        // 5. Append forged huge payload_len (50 MB) after valid block -> read_payload returns Ok(false) cleanly
+        let mut forged_payload = raw.clone();
+        forged_payload.push(TAG_SAMPLE_BLOCK);
+        forged_payload.extend_from_slice(&(50_000_000u32).to_le_bytes());
+        forged_payload.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&p_trunc, &forged_payload).unwrap();
+        let recovered2 = read_vmon(&p_trunc).unwrap();
+        assert_eq!(recovered2.samples.len(), 2);
+        let _ = std::fs::remove_file(&p_trunc);
+
+        // 6. Corrupt sample block claiming n > raw_len (n=1000, raw_len=10)
+        let p_bad_blk = test_tmp_path("bad_blk.vmon");
+        {
+            let w = VmonWriter::create(&p_bad_blk, CH_GPU, &meta, 3).unwrap();
+            w.finish().unwrap();
+        }
+        let base = std::fs::read(&p_bad_blk).unwrap();
+        let header_only = &base[..base.len() - 21];
+        let mut bad_blk = header_only.to_vec();
+        bad_blk.push(TAG_SAMPLE_BLOCK);
+        bad_blk.extend_from_slice(&12u32.to_le_bytes()); // payload_len
+        bad_blk.extend_from_slice(&1000u32.to_le_bytes()); // n
+        bad_blk.extend_from_slice(&10u32.to_le_bytes()); // raw_len
+        bad_blk.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&p_bad_blk, &bad_blk).unwrap();
+        assert!(read_vmon(&p_bad_blk).is_err());
+
+        // 7. Corrupt event block with forged count = u32::MAX in small zstd frame
+        let mut ev_raw = Vec::new();
+        ev_raw.extend_from_slice(&u32::MAX.to_le_bytes());
+        ev_raw.extend_from_slice(&[0u8; 8]);
+        let ev_comp = zstd::bulk::compress(&ev_raw, 3).unwrap();
+        let mut bad_ev = header_only.to_vec();
+        bad_ev.push(TAG_EVENT_BLOCK);
+        bad_ev.extend_from_slice(&((4 + ev_comp.len()) as u32).to_le_bytes());
+        bad_ev.extend_from_slice(&(ev_raw.len() as u32).to_le_bytes());
+        bad_ev.extend_from_slice(&ev_comp);
+        std::fs::write(&p_bad_blk, &bad_ev).unwrap();
+        let info_ev = inspect_vmon_streaming(&p_bad_blk).unwrap();
+        assert_eq!(info_ev.event_count, 0);
+        let data_ev = read_vmon(&p_bad_blk).unwrap();
+        assert!(data_ev.events.is_empty());
+
+        // 8. Forged trailing VIDX index with out-of-bounds offset must be ignored (fallback to sequential)
+        let mut forged_idx = header_only.to_vec();
+        let idx_offset = forged_idx.len() as u64;
+        forged_idx.push(TAG_BLOCK_INDEX);
+        forged_idx.extend_from_slice(&(4u32 + 20 + 12).to_le_bytes());
+        forged_idx.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+        forged_idx.extend_from_slice(&0u64.to_le_bytes()); // invalid file_offset (< header_end)
+        forged_idx.extend_from_slice(&100u32.to_le_bytes());
+        forged_idx.extend_from_slice(&200u32.to_le_bytes());
+        forged_idx.extend_from_slice(&u32::MAX.to_le_bytes()); // bogus count
+        forged_idx.extend_from_slice(&idx_offset.to_le_bytes());
+        forged_idx.extend_from_slice(INDEX_FOOTER_MAGIC);
+        std::fs::write(&p_bad_blk, &forged_idx).unwrap();
+        let sr = VmonStreamReader::open(&p_bad_blk).unwrap();
+        assert!(sr.block_index().is_none());
+
+        let _ = std::fs::remove_file(&p_bad_blk);
+    }
+
+    #[test]
+    fn vmon_writer_vidx_consistency_zero_one_block_and_write_failure() {
+        let meta = test_meta();
+
+        // 0-block VIDX consistency
+        let p0 = test_tmp_path("vidx_0blk.vmon");
+        {
+            let w = VmonWriter::create(&p0, CH_GPU, &meta, 3).unwrap();
+            w.finish().unwrap();
+        }
+        let mut sr0 = VmonStreamReader::open(&p0).unwrap();
+        assert_eq!(sr0.block_index().unwrap().len(), 0);
+        assert!(sr0.seek_to_time_ms(100).unwrap());
+        assert!(sr0.next_block_header().unwrap().is_none());
+        let _ = std::fs::remove_file(&p0);
+
+        // 1-block (1-sample) VIDX consistency
+        let p1 = test_tmp_path("vidx_1blk.vmon");
+        {
+            let mut w = VmonWriter::create(&p1, CH_GPU, &meta, 3).unwrap();
+            w.write_sample_block(&[Sample {
+                t_ms: 100,
+                dt_ms: 100,
+                card_used_mb: 512,
+                ..Default::default()
+            }])
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let mut sr1 = VmonStreamReader::open(&p1).unwrap();
+        let idx1 = sr1.block_index().unwrap();
+        assert_eq!(idx1.len(), 1);
+        assert_eq!(idx1[0].count, 1);
+        assert_eq!(idx1[0].start_t_ms, 100);
+        assert_eq!(idx1[0].end_t_ms, 100);
+        assert!(sr1.seek_to_time_ms(100).unwrap());
+        let mut out = Vec::new();
+        match sr1.next_block_header().unwrap().unwrap() {
+            NextBlockHeader::Sample { payload_len } => {
+                assert!(sr1.read_payload(payload_len).unwrap());
+                assert!(sr1.decode_sample_block_into(&mut out).unwrap());
+            }
+            _ => panic!("expected sample block"),
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].card_used_mb, 512);
+        let _ = std::fs::remove_file(&p1);
+
+        // Write failure simulation: `write_failed` prevents corrupt VIDX footer on drop/finish
+        let p_fail = test_tmp_path("vidx_fail.vmon");
+        {
+            let mut w = VmonWriter::create(&p_fail, CH_GPU, &meta, 3).unwrap();
+            w.write_sample_block(&[Sample {
+                t_ms: 100,
+                dt_ms: 100,
+                card_used_mb: 777,
+                ..Default::default()
+            }])
+            .unwrap();
+            w.write_failed = true;
+            assert!(w.finish().is_err());
+        }
+        let sr_fail = VmonStreamReader::open(&p_fail).unwrap();
+        assert!(sr_fail.block_index().is_none());
+        let recovered = read_vmon(&p_fail).unwrap();
+        assert_eq!(recovered.samples.len(), 1);
+        assert_eq!(recovered.samples[0].card_used_mb, 777);
+        let _ = std::fs::remove_file(&p_fail);
     }
 }

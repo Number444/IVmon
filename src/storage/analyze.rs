@@ -99,6 +99,26 @@ pub struct HitchSpike {
     pub card_used_mb: u32,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HitchCluster {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub duration_s: f64,
+    pub ticks: usize,
+    pub peak_ms: f64,
+    pub avg_fps: f64,
+    pub gpu_util_min: u8,
+    pub gpu_util_max: u8,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HitchSummary {
+    pub hitch_ticks_50ms: usize,
+    pub hitch_ticks_100ms: usize,
+    pub cluster_count: usize,
+    pub top_clusters: Vec<HitchCluster>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SummaryReport {
     pub tool_version: String,
@@ -117,6 +137,8 @@ pub struct SummaryReport {
     pub fps: Option<FpsSessionSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub top_hitches: Vec<HitchSpike>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hitch_summary: Option<HitchSummary>,
     pub metrics: BTreeMap<String, MetricStats>,
     pub throttle_pct: BTreeMap<String, f64>,
     pub session_drift: BTreeMap<String, f64>,
@@ -126,8 +148,17 @@ pub struct SummaryReport {
     pub update_available: Option<UpdateNotice>,
 }
 
+#[inline]
 fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 10.0).round() / 10.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
 }
 
 fn compute_stats_in_place(vals: &mut Vec<f64>) -> Option<MetricStats> {
@@ -303,7 +334,94 @@ fn compute_stats_u32_in_place(vals: &mut Vec<u32>, div10: bool) -> Option<Metric
     })
 }
 
+fn compute_stats_i32_in_place(vals: &mut Vec<i32>) -> Option<MetricStats> {
+    let n = vals.len();
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        let v = round1(vals[0] as f64);
+        return Some(MetricStats {
+            min: v,
+            p10: v,
+            med: v,
+            avg: v,
+            p90: v,
+            max: v,
+        });
+    }
+    if n == 2 {
+        let (lo_raw, hi_raw) = if vals[0] <= vals[1] {
+            (vals[0], vals[1])
+        } else {
+            (vals[1], vals[0])
+        };
+        let lo = lo_raw as f64;
+        let hi = hi_raw as f64;
+        let avg = round1((lo + hi) * 0.5);
+        return Some(MetricStats {
+            min: round1(lo),
+            p10: round1(lo),
+            med: avg,
+            avg,
+            p90: round1(lo),
+            max: round1(hi),
+        });
+    }
+
+    let mut min_raw = vals[0];
+    let mut max_raw = vals[0];
+    let mut sum = 0i64;
+    for &v in vals.iter() {
+        if v < min_raw {
+            min_raw = v;
+        }
+        if v > max_raw {
+            max_raw = v;
+        }
+        sum += v as i64;
+    }
+
+    let idx_10 = (((n - 1) as f64 * 0.10).floor() as usize).min(n - 1);
+    let idx_med_hi = n / 2;
+    let idx_90 = (((n - 1) as f64 * 0.90).floor() as usize).min(n - 1);
+
+    let (left, med_hi_ref, right) = vals.select_nth_unstable(idx_med_hi);
+    let med_hi = *med_hi_ref;
+
+    let (_, p10_ref, left_hi) = left.select_nth_unstable(idx_10);
+    let p10_raw = *p10_ref;
+
+    let med_v = if n % 2 == 1 {
+        med_hi as f64
+    } else {
+        let idx_med_lo = idx_med_hi - 1;
+        let med_lo = if idx_med_lo == idx_10 {
+            p10_raw
+        } else {
+            left_hi.iter().copied().max().unwrap_or(i32::MIN)
+        };
+        (med_lo as f64 + med_hi as f64) * 0.5
+    };
+
+    let p90_raw = if idx_90 == idx_med_hi {
+        med_hi
+    } else {
+        *right.select_nth_unstable(idx_90 - idx_med_hi - 1).1
+    };
+
+    Some(MetricStats {
+        min: round1(min_raw as f64),
+        p10: round1(p10_raw as f64),
+        med: round1(med_v),
+        avg: round1(sum as f64 / n as f64),
+        p90: round1(p90_raw as f64),
+        max: round1(max_raw as f64),
+    })
+}
+
 const TOP_HITCHES_MAX: usize = 10;
+const TOP_CLUSTERS_MAX: usize = 5;
 const HITCH_MIN_MS_D: u32 = 500;
 
 struct HitchTracker {
@@ -358,6 +476,148 @@ impl HitchTracker {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClusterRaw {
+    start_t_ms: u64,
+    end_t_ms: u64,
+    ticks: usize,
+    peak_ms_d: u32,
+    fps_sum: u64,
+    fps_count: usize,
+    gpu_util_min: u8,
+    gpu_util_max: u8,
+}
+
+struct HitchClusterTracker {
+    cluster_gap_ms: u64,
+    has_gpu: bool,
+    hitch_ticks_50ms: usize,
+    hitch_ticks_100ms: usize,
+    cluster_count: usize,
+    active: Option<ClusterRaw>,
+    top: Vec<ClusterRaw>,
+}
+
+impl HitchClusterTracker {
+    fn new(interval_ms: u32, has_gpu: bool) -> Self {
+        Self {
+            cluster_gap_ms: (interval_ms as u64).saturating_mul(2).max(500),
+            has_gpu,
+            hitch_ticks_50ms: 0,
+            hitch_ticks_100ms: 0,
+            cluster_count: 0,
+            active: None,
+            top: Vec::with_capacity(TOP_CLUSTERS_MAX),
+        }
+    }
+
+    #[inline]
+    fn cmp_cluster(a: &ClusterRaw, b: &ClusterRaw) -> std::cmp::Ordering {
+        b.peak_ms_d
+            .cmp(&a.peak_ms_d)
+            .then_with(|| b.ticks.cmp(&a.ticks))
+            .then_with(|| a.start_t_ms.cmp(&b.start_t_ms))
+    }
+
+    fn flush_cluster(&mut self, c: ClusterRaw) {
+        self.cluster_count += 1;
+        if self.top.len() < TOP_CLUSTERS_MAX {
+            self.top.push(c);
+            if self.top.len() == TOP_CLUSTERS_MAX {
+                self.top.sort_unstable_by(Self::cmp_cluster);
+            }
+            return;
+        }
+        let worst = &self.top[TOP_CLUSTERS_MAX - 1];
+        if Self::cmp_cluster(&c, worst) == std::cmp::Ordering::Less {
+            self.top[TOP_CLUSTERS_MAX - 1] = c;
+            self.top.sort_unstable_by(Self::cmp_cluster);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, s: &Sample) {
+        if s.frame_ms_max_d < HITCH_MIN_MS_D {
+            return;
+        }
+        self.hitch_ticks_50ms += 1;
+        if s.frame_ms_max_d >= 1000 {
+            self.hitch_ticks_100ms += 1;
+        }
+        if let Some(mut cur) = self.active.take() {
+            if s.t_ms.saturating_sub(cur.end_t_ms) <= self.cluster_gap_ms {
+                cur.end_t_ms = s.t_ms;
+                cur.ticks += 1;
+                if s.frame_ms_max_d > cur.peak_ms_d {
+                    cur.peak_ms_d = s.frame_ms_max_d;
+                }
+                if s.fps_dfps > 0 {
+                    cur.fps_sum += s.fps_dfps as u64;
+                    cur.fps_count += 1;
+                }
+                if self.has_gpu {
+                    cur.gpu_util_min = cur.gpu_util_min.min(s.gpu_util_pct);
+                    cur.gpu_util_max = cur.gpu_util_max.max(s.gpu_util_pct);
+                }
+                self.active = Some(cur);
+                return;
+            }
+            self.flush_cluster(cur);
+        }
+        let (gpu_min, gpu_max) = if self.has_gpu {
+            (s.gpu_util_pct, s.gpu_util_pct)
+        } else {
+            (0, 0)
+        };
+        self.active = Some(ClusterRaw {
+            start_t_ms: s.t_ms,
+            end_t_ms: s.t_ms,
+            ticks: 1,
+            peak_ms_d: s.frame_ms_max_d,
+            fps_sum: if s.fps_dfps > 0 { s.fps_dfps as u64 } else { 0 },
+            fps_count: usize::from(s.fps_dfps > 0),
+            gpu_util_min: gpu_min,
+            gpu_util_max: gpu_max,
+        });
+    }
+
+    fn finish(mut self) -> Option<HitchSummary> {
+        if let Some(cur) = self.active.take() {
+            self.flush_cluster(cur);
+        }
+        if self.cluster_count == 0 {
+            return None;
+        }
+        if self.top.len() < TOP_CLUSTERS_MAX {
+            self.top.sort_unstable_by(Self::cmp_cluster);
+        }
+        let top_clusters = self
+            .top
+            .into_iter()
+            .map(|c| HitchCluster {
+                start_s: c.start_t_ms as f64 / 1000.0,
+                end_s: c.end_t_ms as f64 / 1000.0,
+                duration_s: round1((c.end_t_ms.saturating_sub(c.start_t_ms)) as f64 / 1000.0),
+                ticks: c.ticks,
+                peak_ms: round1(c.peak_ms_d as f64 / 10.0),
+                avg_fps: if c.fps_count > 0 {
+                    round1((c.fps_sum as f64 / c.fps_count as f64) / 10.0)
+                } else {
+                    0.0
+                },
+                gpu_util_min: c.gpu_util_min,
+                gpu_util_max: c.gpu_util_max,
+            })
+            .collect();
+        Some(HitchSummary {
+            hitch_ticks_50ms: self.hitch_ticks_50ms,
+            hitch_ticks_100ms: self.hitch_ticks_100ms,
+            cluster_count: self.cluster_count,
+            top_clusters,
+        })
+    }
+}
+
 struct BoundedHist {
     counts: Vec<u32>,
     overflow: Vec<u32>,
@@ -383,7 +643,7 @@ impl BoundedHist {
     fn push(&mut self, v: u32) {
         let idx = v as usize;
         if idx < self.counts.len() {
-            self.counts[idx] += 1;
+            self.counts[idx] = self.counts[idx].saturating_add(1);
         } else {
             self.overflow.push(v);
         }
@@ -447,6 +707,16 @@ impl BoundedHist {
                 v_hi = iv;
                 got_hi = true;
             }
+        }
+
+        if digits == 0 && !div10 {
+            let md_raw = if n % 2 == 1 {
+                v_hi as u64
+            } else {
+                (v_lo as u64 + v_hi as u64 + 1) / 2
+            };
+            write_u64_range_fast(dst, min_raw as u64, md_raw, max_raw as u64);
+            return Ok(());
         }
 
         let scale = |v: u32| if div10 { v as f64 / 10.0 } else { v as f64 };
@@ -949,17 +1219,28 @@ pub fn build_summary(
     };
 
     let mut hitch_tracker = HitchTracker::new();
+    let mut cluster_tracker = HitchClusterTracker::new(data.meta.interval_ms, m & CH_GPU != 0);
     if m & CH_FPS != 0 {
         for s in win {
             hitch_tracker.push(s);
+            cluster_tracker.push(s);
         }
     }
     let top_hitches = hitch_tracker.finish();
+    let hitch_summary = cluster_tracker.finish();
 
     SummaryReport {
         tool_version: data.meta.tool_version.clone(),
-        start_ts: format_epoch_ms(data.meta.start_epoch_ms + first_t as i64),
-        end_ts: format_epoch_ms(data.meta.start_epoch_ms + last_t as i64),
+        start_ts: format_epoch_ms(
+            data.meta
+                .start_epoch_ms
+                .saturating_add(first_t.min(i64::MAX as u64) as i64),
+        ),
+        end_ts: format_epoch_ms(
+            data.meta
+                .start_epoch_ms
+                .saturating_add(last_t.min(i64::MAX as u64) as i64),
+        ),
         duration_s: round1(dur_s),
         interval_ms: data.meta.interval_ms,
         actual_hz,
@@ -971,6 +1252,7 @@ pub fn build_summary(
         bytes_per_sample,
         fps: fps_summary,
         top_hitches,
+        hitch_summary,
         metrics,
         throttle_pct,
         session_drift,
@@ -979,6 +1261,8 @@ pub fn build_summary(
         update_available: None,
     }
 }
+
+const MAX_PREALLOC_SAMPLES: usize = 262_144;
 
 pub fn build_summary_streaming(
     vmon_path: &Path,
@@ -996,7 +1280,11 @@ pub fn build_summary_streaming(
     let full_window = from_s.is_none() && to_s.is_none();
 
     let (has_index, mut total_file_samples) = match reader.block_index() {
-        Some(idx) => (true, idx.iter().map(|e| e.count as usize).sum::<usize>()),
+        Some(idx) => (
+            true,
+            idx.iter()
+                .fold(0usize, |acc, e| acc.saturating_add(e.count as usize)),
+        ),
         None => (false, 0usize),
     };
     if has_index && min_ms > 0 {
@@ -1021,12 +1309,12 @@ pub fn build_summary_streaming(
     let est_cap = match reader.block_index() {
         Some(idx) => {
             if full_window {
-                total_file_samples
+                total_file_samples.min(MAX_PREALLOC_SAMPLES)
             } else {
                 idx.iter()
                     .filter(|e| (e.end_t_ms as u64) >= min_ms && (e.start_t_ms as u64) <= max_ms)
-                    .map(|e| e.count as usize)
-                    .sum()
+                    .fold(0usize, |acc, e| acc.saturating_add(e.count as usize))
+                    .min(MAX_PREALLOC_SAMPLES)
             }
         }
         None => 0,
@@ -1061,10 +1349,11 @@ pub fn build_summary_streaming(
     let mut hitches_50ms = 0u64;
     let mut hitches_100ms = 0u64;
     let mut hitch_tracker = HitchTracker::new();
+    let mut cluster_tracker = HitchClusterTracker::new(meta.interval_ms, has_gpu);
 
     let mut samples_buf: Vec<Sample> = Vec::with_capacity(256);
     let mut events_buf: Vec<EventRecord> = Vec::with_capacity(64);
-    let mut past_max = false;
+    let mut past_max = min_ms > max_ms;
 
     while let Some(hdr) = reader.next_block_header()? {
         match hdr {
@@ -1089,6 +1378,13 @@ pub fn build_summary_streaming(
                 }
                 let ok = if has_index {
                     reader.decode_sample_block_if_reaches(min_ms, &mut samples_buf)?
+                } else if min_ms > 0 {
+                    let (blk_n, dec) =
+                        reader.decode_sample_block_if_reaches_counted(min_ms, &mut samples_buf)?;
+                    if dec {
+                        total_file_samples += blk_n;
+                    }
+                    dec
                 } else {
                     samples_buf.clear();
                     let dec = reader.decode_sample_block_into(&mut samples_buf)?;
@@ -1100,57 +1396,112 @@ pub fn build_summary_streaming(
                 if !ok {
                     break;
                 }
-                for &s in &samples_buf {
-                    if s.t_ms < min_ms {
-                        continue;
-                    }
-                    if s.t_ms > max_ms {
+                if samples_buf.is_empty() {
+                    continue;
+                }
+                let blk_first = samples_buf[0].t_ms;
+                let blk_last = samples_buf[samples_buf.len() - 1].t_ms;
+                let blk: &[Sample] = if blk_first >= min_ms && blk_last <= max_ms {
+                    &samples_buf
+                } else {
+                    let start = if blk_first < min_ms {
+                        samples_buf.partition_point(|s| s.t_ms < min_ms)
+                    } else {
+                        0
+                    };
+                    let end = if blk_last > max_ms {
                         past_max = true;
-                        break;
-                    }
-                    if win_first.is_none() {
-                        win_first = Some(s);
-                    }
-                    win_last = Some(s);
-                    if has_vram_proc && s.target_local_mb >= 50 {
-                        if first_active_vram.is_none() {
-                            first_active_vram = Some((n, s));
-                        }
-                        last_active_vram = Some((n, s));
-                    }
-                    n += 1;
+                        start + samples_buf[start..].partition_point(|s| s.t_ms <= max_ms)
+                    } else {
+                        samples_buf.len()
+                    };
+                    &samples_buf[start..end]
+                };
+                if blk.is_empty() {
+                    continue;
+                }
 
-                    if has_gpu {
-                        v_card_used.push(s.card_used_mb);
-                        h_gpu_util.as_mut().unwrap().push(s.gpu_util_pct as u32);
-                        h_mem_util.as_mut().unwrap().push(s.mem_util_pct as u32);
-                        h_temp_c.as_mut().unwrap().push(s.temp_c as u32);
-                        h_power_dw.as_mut().unwrap().push(s.power_dw as u32);
-                        h_gpu_clock.as_mut().unwrap().push(s.gpu_clock_mhz as u32);
+                if win_first.is_none() {
+                    win_first = Some(blk[0]);
+                }
+                win_last = Some(blk[blk.len() - 1]);
+                let base_n = n;
+                n += blk.len();
+
+                if has_gpu {
+                    v_card_used.reserve(blk.len());
+                    if let (Some(hu), Some(hm), Some(ht), Some(hp), Some(hc)) = (
+                        h_gpu_util.as_mut(),
+                        h_mem_util.as_mut(),
+                        h_temp_c.as_mut(),
+                        h_power_dw.as_mut(),
+                        h_gpu_clock.as_mut(),
+                    ) {
+                        for s in blk {
+                            v_card_used.push(s.card_used_mb);
+                            hu.push(s.gpu_util_pct as u32);
+                            hm.push(s.mem_util_pct as u32);
+                            ht.push(s.temp_c as u32);
+                            hp.push(s.power_dw as u32);
+                            hc.push(s.gpu_clock_mhz as u32);
+                        }
                     }
-                    if has_gpu_ext {
+                }
+                if has_gpu_ext {
+                    v_pcie_tx.reserve(blk.len());
+                    v_pcie_rx.reserve(blk.len());
+                    for s in blk {
                         v_pcie_tx.push(s.pcie_tx_kb);
                         v_pcie_rx.push(s.pcie_rx_kb);
-                        for r in decode_throttle_reasons(s.throttle_mask) {
-                            *throttle_counts.entry(r).or_insert(0) += 1;
+                        if s.throttle_mask != 0 {
+                            for r in decode_throttle_reasons(s.throttle_mask) {
+                                *throttle_counts.entry(r).or_insert(0) += 1;
+                            }
                         }
                     }
-                    if has_vram_proc {
+                }
+                if has_vram_proc {
+                    v_adapter_ded.reserve(blk.len());
+                    v_target_local.reserve(blk.len());
+                    v_target_shared.reserve(blk.len());
+                    v_other_local.reserve(blk.len());
+                    v_other_shared.reserve(blk.len());
+                    for (idx, s) in blk.iter().enumerate() {
+                        if s.target_local_mb >= 50 {
+                            if first_active_vram.is_none() {
+                                first_active_vram = Some((base_n + idx, *s));
+                            }
+                            last_active_vram = Some((base_n + idx, *s));
+                        }
                         v_adapter_ded.push(s.adapter_ded_mb);
                         v_target_local.push(s.target_local_mb);
                         v_target_shared.push(s.target_shared_mb);
                         v_other_local.push(s.other_local_mb);
                         v_other_shared.push(s.other_shared_mb);
                     }
-                    if has_ram {
+                }
+                if has_ram {
+                    v_sys_ram_avail.reserve(blk.len());
+                    v_target_ram_ws.reserve(blk.len());
+                    v_target_ram_pm.reserve(blk.len());
+                    for s in blk {
                         v_sys_ram_avail.push(s.sys_ram_avail_mb);
                         v_target_ram_ws.push(s.target_ram_ws_mb);
                         v_target_ram_pm.push(s.target_ram_pm_mb);
                     }
-                    if has_cpu {
-                        h_target_cpu.as_mut().unwrap().push(s.target_cpu_dpct as u32);
+                }
+                if has_cpu {
+                    if let Some(hcpu) = h_target_cpu.as_mut() {
+                        for s in blk {
+                            hcpu.push(s.target_cpu_dpct as u32);
+                        }
                     }
-                    if has_fps {
+                }
+                if has_fps {
+                    v_fps_dfps.reserve(blk.len());
+                    v_frame_ms_avg.reserve(blk.len());
+                    v_frame_ms_max.reserve(blk.len());
+                    for s in blk {
                         if s.fps_dfps > 0 {
                             v_fps_dfps.push(s.fps_dfps);
                         }
@@ -1167,7 +1518,8 @@ pub fn build_summary_streaming(
                         if s.frame_ms_max_d >= 1000 {
                             hitches_100ms += 1;
                         }
-                        hitch_tracker.push(&s);
+                        hitch_tracker.push(s);
+                        cluster_tracker.push(s);
                     }
                 }
             }
@@ -1209,14 +1561,67 @@ pub fn build_summary_streaming(
 
     let mut metrics = BTreeMap::new();
 
+    // Free standalone channel vectors before allocating `gap_vals` to minimize peak RSS.
+    if has_gpu_ext {
+        if let Some(st) = compute_stats_u32_in_place(&mut v_pcie_tx, false) {
+            metrics.insert("pcie_tx_kb".to_string(), st);
+        }
+        drop(v_pcie_tx);
+        if let Some(st) = compute_stats_u32_in_place(&mut v_pcie_rx, false) {
+            metrics.insert("pcie_rx_kb".to_string(), st);
+        }
+        drop(v_pcie_rx);
+    }
+    if has_vram_proc {
+        if let Some(st) = compute_stats_u32_in_place(&mut v_adapter_ded, false) {
+            metrics.insert("adapter_ded_mb".to_string(), st);
+        }
+        drop(v_adapter_ded);
+        if let Some(st) = compute_stats_u32_in_place(&mut v_target_shared, false) {
+            metrics.insert("target_shared_mb".to_string(), st);
+        }
+        drop(v_target_shared);
+        if let Some(st) = compute_stats_u32_in_place(&mut v_other_shared, false) {
+            metrics.insert("other_shared_mb".to_string(), st);
+        }
+        drop(v_other_shared);
+    }
+    if has_ram {
+        if let Some(st) = compute_stats_u32_in_place(&mut v_sys_ram_avail, false) {
+            metrics.insert("sys_ram_avail_mb".to_string(), st);
+        }
+        drop(v_sys_ram_avail);
+        if let Some(st) = compute_stats_u32_in_place(&mut v_target_ram_ws, false) {
+            metrics.insert("target_ram_ws_mb".to_string(), st);
+        }
+        drop(v_target_ram_ws);
+        if let Some(st) = compute_stats_u32_in_place(&mut v_target_ram_pm, false) {
+            metrics.insert("target_ram_pm_mb".to_string(), st);
+        }
+        drop(v_target_ram_pm);
+    }
+    if has_fps {
+        if let Some(st) = compute_stats_u32_in_place(&mut v_fps_dfps, true) {
+            metrics.insert("fps".to_string(), st);
+        }
+        drop(v_fps_dfps);
+        if let Some(st) = compute_stats_u32_in_place(&mut v_frame_ms_avg, true) {
+            metrics.insert("frame_ms_avg".to_string(), st);
+        }
+        drop(v_frame_ms_avg);
+    }
+
     if has_vram_proc && has_gpu {
-        let mut gap_vals: Vec<f64> = v_card_used
+        let mut gap_vals: Vec<i32> = v_card_used
             .iter()
             .zip(v_target_local.iter())
             .zip(v_other_local.iter())
-            .map(|((&c, &tl), &ol)| c as f64 - tl as f64 - ol as f64)
+            .map(|((&c, &tl), &ol)| {
+                (c as i64 - tl as i64 - ol as i64)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            })
             .collect();
-        if let Some(st) = compute_stats_in_place(&mut gap_vals) {
+        if let Some(st) = compute_stats_i32_in_place(&mut gap_vals) {
             metrics.insert("hidden_gap_mb".to_string(), st);
         }
     }
@@ -1225,6 +1630,7 @@ pub fn build_summary_streaming(
         if let Some(st) = compute_stats_u32_in_place(&mut v_card_used, false) {
             metrics.insert("card_used_mb".to_string(), st);
         }
+        drop(v_card_used);
         if let Some(st) = h_gpu_util.take().and_then(|h| h.into_stats(false)) {
             metrics.insert("gpu_util_pct".to_string(), st);
         }
@@ -1241,41 +1647,15 @@ pub fn build_summary_streaming(
             metrics.insert("gpu_clock_mhz".to_string(), st);
         }
     }
-    if has_gpu_ext {
-        if let Some(st) = compute_stats_u32_in_place(&mut v_pcie_tx, false) {
-            metrics.insert("pcie_tx_kb".to_string(), st);
-        }
-        if let Some(st) = compute_stats_u32_in_place(&mut v_pcie_rx, false) {
-            metrics.insert("pcie_rx_kb".to_string(), st);
-        }
-    }
     if has_vram_proc {
-        if let Some(st) = compute_stats_u32_in_place(&mut v_adapter_ded, false) {
-            metrics.insert("adapter_ded_mb".to_string(), st);
-        }
         if let Some(st) = compute_stats_u32_in_place(&mut v_target_local, false) {
             metrics.insert("target_local_mb".to_string(), st);
         }
-        if let Some(st) = compute_stats_u32_in_place(&mut v_target_shared, false) {
-            metrics.insert("target_shared_mb".to_string(), st);
-        }
+        drop(v_target_local);
         if let Some(st) = compute_stats_u32_in_place(&mut v_other_local, false) {
             metrics.insert("other_local_mb".to_string(), st);
         }
-        if let Some(st) = compute_stats_u32_in_place(&mut v_other_shared, false) {
-            metrics.insert("other_shared_mb".to_string(), st);
-        }
-    }
-    if has_ram {
-        if let Some(st) = compute_stats_u32_in_place(&mut v_sys_ram_avail, false) {
-            metrics.insert("sys_ram_avail_mb".to_string(), st);
-        }
-        if let Some(st) = compute_stats_u32_in_place(&mut v_target_ram_ws, false) {
-            metrics.insert("target_ram_ws_mb".to_string(), st);
-        }
-        if let Some(st) = compute_stats_u32_in_place(&mut v_target_ram_pm, false) {
-            metrics.insert("target_ram_pm_mb".to_string(), st);
-        }
+        drop(v_other_local);
     }
     if has_cpu {
         if let Some(st) = h_target_cpu.take().and_then(|h| h.into_stats(true)) {
@@ -1283,12 +1663,6 @@ pub fn build_summary_streaming(
         }
     }
     if has_fps {
-        if let Some(st) = compute_stats_u32_in_place(&mut v_fps_dfps, true) {
-            metrics.insert("fps".to_string(), st);
-        }
-        if let Some(st) = compute_stats_u32_in_place(&mut v_frame_ms_avg, true) {
-            metrics.insert("frame_ms_avg".to_string(), st);
-        }
         if let Some(st) = compute_stats_u32_in_place(&mut v_frame_ms_max, true) {
             metrics.insert("frame_ms_max".to_string(), st);
         }
@@ -1309,18 +1683,19 @@ pub fn build_summary_streaming(
             let (p95, p99, max_ms) = if v_frame_ms_max.is_empty() {
                 (0.0, 0.0, 0.0)
             } else {
-                let max_v = v_frame_ms_max.iter().copied().max().unwrap_or(0) as f64 / 10.0;
                 let len = v_frame_ms_max.len();
                 let idx_95 = (((len - 1) as f64 * 0.95).floor() as usize).min(len - 1);
                 let idx_99 = (((len - 1) as f64 * 0.99).floor() as usize).min(len - 1);
                 let (_, p95_ref, right) = v_frame_ms_max.select_nth_unstable(idx_95);
-                let p95_raw = *p95_ref as f64 / 10.0;
+                let p95_u32 = *p95_ref;
+                let max_u32 = right.iter().copied().max().unwrap_or(p95_u32).max(p95_u32);
+                let p95_raw = p95_u32 as f64 / 10.0;
                 let p99_raw = if idx_99 == idx_95 {
                     p95_raw
                 } else {
                     *right.select_nth_unstable(idx_99 - idx_95 - 1).1 as f64 / 10.0
                 };
-                (round1(p95_raw), round1(p99_raw), round1(max_v))
+                (round1(p95_raw), round1(p99_raw), round1(max_u32 as f64 / 10.0))
             };
             Some(FpsSessionSummary {
                 total_frames,
@@ -1359,38 +1734,40 @@ pub fn build_summary_streaming(
 
     let mut session_drift = BTreeMap::new();
     if n >= 2 {
-        let (first, last) = if has_vram_proc {
-            if let (Some((i, s_i)), Some((j, s_j))) = (first_active_vram, last_active_vram) {
-                if i < j {
-                    (s_i, s_j)
+        if let (Some(wf), Some(wl)) = (win_first, win_last) {
+            let (first, last) = if has_vram_proc {
+                if let (Some((i, s_i)), Some((j, s_j))) = (first_active_vram, last_active_vram) {
+                    if i < j {
+                        (s_i, s_j)
+                    } else {
+                        (wf, wl)
+                    }
                 } else {
-                    (win_first.unwrap(), win_last.unwrap())
+                    (wf, wl)
                 }
             } else {
-                (win_first.unwrap(), win_last.unwrap())
+                (wf, wl)
+            };
+            if has_vram_proc {
+                session_drift.insert(
+                    "target_local_mb".to_string(),
+                    (last.target_local_mb as f64) - (first.target_local_mb as f64),
+                );
+                session_drift.insert(
+                    "target_shared_mb".to_string(),
+                    (last.target_shared_mb as f64) - (first.target_shared_mb as f64),
+                );
             }
-        } else {
-            (win_first.unwrap(), win_last.unwrap())
-        };
-        if has_vram_proc {
-            session_drift.insert(
-                "target_local_mb".to_string(),
-                (last.target_local_mb as f64) - (first.target_local_mb as f64),
-            );
-            session_drift.insert(
-                "target_shared_mb".to_string(),
-                (last.target_shared_mb as f64) - (first.target_shared_mb as f64),
-            );
-        }
-        if has_ram {
-            session_drift.insert(
-                "target_ram_ws_mb".to_string(),
-                (last.target_ram_ws_mb as f64) - (first.target_ram_ws_mb as f64),
-            );
-            session_drift.insert(
-                "target_handles".to_string(),
-                (last.target_handles as f64) - (first.target_handles as f64),
-            );
+            if has_ram {
+                session_drift.insert(
+                    "target_ram_ws_mb".to_string(),
+                    (last.target_ram_ws_mb as f64) - (first.target_ram_ws_mb as f64),
+                );
+                session_drift.insert(
+                    "target_handles".to_string(),
+                    (last.target_handles as f64) - (first.target_handles as f64),
+                );
+            }
         }
     }
 
@@ -1402,8 +1779,14 @@ pub fn build_summary_streaming(
 
     Ok(SummaryReport {
         tool_version: meta.tool_version,
-        start_ts: format_epoch_ms(meta.start_epoch_ms + first_t as i64),
-        end_ts: format_epoch_ms(meta.start_epoch_ms + last_t as i64),
+        start_ts: format_epoch_ms(
+            meta.start_epoch_ms
+                .saturating_add(first_t.min(i64::MAX as u64) as i64),
+        ),
+        end_ts: format_epoch_ms(
+            meta.start_epoch_ms
+                .saturating_add(last_t.min(i64::MAX as u64) as i64),
+        ),
         duration_s: round1(dur_s),
         interval_ms: meta.interval_ms,
         actual_hz,
@@ -1415,6 +1798,7 @@ pub fn build_summary_streaming(
         bytes_per_sample,
         fps: fps_summary,
         top_hitches: hitch_tracker.finish(),
+        hitch_summary: cluster_tracker.finish(),
         metrics,
         throttle_pct,
         session_drift,
@@ -1424,26 +1808,71 @@ pub fn build_summary_streaming(
     })
 }
 
+struct IntTols {
+    vram_mb: Option<u32>,
+    shared_mb: Option<u32>,
+    other_mb: Option<u32>,
+    card_mb: Option<u32>,
+    gpu_pct: Option<u32>,
+    ram_mb: Option<u32>,
+    sysfree_mb: Option<u32>,
+    cpu_pct: f64,
+    fps: f64,
+}
+
+impl IntTols {
+    #[inline]
+    fn floor_limit(v: f64) -> Option<u32> {
+        if v < 0.0 {
+            None
+        } else if v >= u32::MAX as f64 {
+            Some(u32::MAX)
+        } else {
+            Some(v.floor() as u32)
+        }
+    }
+
+    fn from_tolerances(t: &Tolerances) -> Self {
+        Self {
+            vram_mb: Self::floor_limit(t.vram_mb),
+            shared_mb: Self::floor_limit(t.shared_mb),
+            other_mb: Self::floor_limit(t.other_mb),
+            card_mb: Self::floor_limit(t.card_mb),
+            gpu_pct: Self::floor_limit(t.gpu_pct),
+            ram_mb: Self::floor_limit(t.ram_mb),
+            sysfree_mb: Self::floor_limit(t.sysfree_mb),
+            cpu_pct: t.cpu_pct,
+            fps: t.fps,
+        }
+    }
+}
+
 #[inline]
-fn has_deviation(anchor: &Sample, cur: &Sample, mask: u32, tol: &Tolerances) -> bool {
+fn exceeds_u32_tol(a: u32, b: u32, limit: Option<u32>) -> bool {
+    match limit {
+        Some(lim) => a.abs_diff(b) > lim,
+        None => true,
+    }
+}
+
+#[inline]
+fn has_deviation(anchor: &Sample, cur: &Sample, mask: u32, tol: &IntTols) -> bool {
     if mask & CH_VRAM_PROC != 0
-        && (((cur.target_local_mb as f64) - (anchor.target_local_mb as f64)).abs() > tol.vram_mb
-            || ((cur.target_shared_mb as f64) - (anchor.target_shared_mb as f64)).abs()
-                > tol.shared_mb
-            || ((cur.other_local_mb as f64) - (anchor.other_local_mb as f64)).abs() > tol.other_mb)
+        && (exceeds_u32_tol(cur.target_local_mb, anchor.target_local_mb, tol.vram_mb)
+            || exceeds_u32_tol(cur.target_shared_mb, anchor.target_shared_mb, tol.shared_mb)
+            || exceeds_u32_tol(cur.other_local_mb, anchor.other_local_mb, tol.other_mb))
     {
         return true;
     }
     if mask & CH_GPU != 0
-        && (((cur.card_used_mb as f64) - (anchor.card_used_mb as f64)).abs() > tol.card_mb
-            || ((cur.gpu_util_pct as f64) - (anchor.gpu_util_pct as f64)).abs() > tol.gpu_pct)
+        && (exceeds_u32_tol(cur.card_used_mb, anchor.card_used_mb, tol.card_mb)
+            || exceeds_u32_tol(cur.gpu_util_pct as u32, anchor.gpu_util_pct as u32, tol.gpu_pct))
     {
         return true;
     }
     if mask & CH_RAM != 0
-        && (((cur.target_ram_ws_mb as f64) - (anchor.target_ram_ws_mb as f64)).abs() > tol.ram_mb
-            || ((cur.sys_ram_avail_mb as f64) - (anchor.sys_ram_avail_mb as f64)).abs()
-                > tol.sysfree_mb)
+        && (exceeds_u32_tol(cur.target_ram_ws_mb, anchor.target_ram_ws_mb, tol.ram_mb)
+            || exceeds_u32_tol(cur.sys_ram_avail_mb, anchor.sys_ram_avail_mb, tol.sysfree_mb))
     {
         return true;
     }
@@ -1501,17 +1930,42 @@ fn format_deviation_reasons(
     }
 }
 
+const DEC_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[inline]
 fn push_u64(buf: &mut Vec<u8>, mut v: u64) {
+    if v < 10 {
+        buf.push(b'0' + v as u8);
+        return;
+    }
+    if v < 100 {
+        let idx = (v as usize) * 2;
+        buf.extend_from_slice(&DEC_PAIRS[idx..idx + 2]);
+        return;
+    }
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
-    loop {
+    while v >= 100 {
+        let rem = (v % 100) as usize;
+        v /= 100;
+        i -= 2;
+        let idx = rem * 2;
+        tmp[i] = DEC_PAIRS[idx];
+        tmp[i + 1] = DEC_PAIRS[idx + 1];
+    }
+    if v < 10 {
         i -= 1;
-        tmp[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+        tmp[i] = b'0' + v as u8;
+    } else {
+        let idx = (v as usize) * 2;
+        i -= 2;
+        tmp[i] = DEC_PAIRS[idx];
+        tmp[i + 1] = DEC_PAIRS[idx + 1];
     }
     buf.extend_from_slice(&tmp[i..]);
 }
@@ -1531,6 +1985,18 @@ fn push_dec1_u32(buf: &mut Vec<u8>, v: u32) {
     push_u64(buf, (v / 10) as u64);
     buf.push(b'.');
     buf.push(b'0' + (v % 10) as u8);
+}
+
+#[inline]
+fn write_dec1_range_fast(dst: &mut Vec<u8>, mn: u32, md: u32, mx: u32) {
+    push_dec1_u32(dst, md);
+    if mn != mx {
+        dst.extend_from_slice(b" (");
+        push_dec1_u32(dst, mn);
+        dst.push(b'~');
+        push_dec1_u32(dst, mx);
+        dst.push(b')');
+    }
 }
 
 #[inline]
@@ -1557,6 +2023,18 @@ fn push_csv_escaped_quoted(buf: &mut Vec<u8>, s: &str) {
         buf.push(if b == b'"' { b'\'' } else { b });
     }
     buf.push(b'"');
+}
+
+#[inline]
+fn write_u64_range_fast(dst: &mut Vec<u8>, mn: u64, md: u64, mx: u64) {
+    push_u64(dst, md);
+    if mn != mx {
+        dst.extend_from_slice(b" (");
+        push_u64(dst, mn);
+        dst.push(b'~');
+        push_u64(dst, mx);
+        dst.push(b')');
+    }
 }
 
 #[inline]
@@ -1601,6 +2079,89 @@ fn write_u32_slice_range(
         }
         return Ok(());
     }
+    if digits == 0 && !div10 {
+        let (mn, md, mx) = if n == 1 {
+            let v = vals[0] as u64;
+            (v, v, v)
+        } else if n == 2 {
+            let (lo, hi) = if vals[0] <= vals[1] {
+                (vals[0] as u64, vals[1] as u64)
+            } else {
+                (vals[1] as u64, vals[0] as u64)
+            };
+            (lo, (lo + hi + 1) / 2, hi)
+        } else {
+            let mut min_raw = vals[0];
+            let mut max_raw = vals[0];
+            for &v in vals.iter() {
+                if v < min_raw {
+                    min_raw = v;
+                }
+                if v > max_raw {
+                    max_raw = v;
+                }
+            }
+            let mid = n / 2;
+            let (left, hi_ref, _) = vals.select_nth_unstable(mid);
+            let hi = *hi_ref as u64;
+            let md = if n % 2 == 1 {
+                hi
+            } else {
+                let lo = left.iter().copied().max().unwrap_or(0) as u64;
+                (lo + hi + 1) / 2
+            };
+            (min_raw as u64, md, max_raw as u64)
+        };
+        write_u64_range_fast(dst, mn, md, mx);
+        return Ok(());
+    }
+    if div10 && digits == 1 {
+        if n == 1 {
+            push_dec1_u32(dst, vals[0]);
+            return Ok(());
+        }
+        let (min_raw, lo_raw, hi_raw, max_raw, is_odd) = if n == 2 {
+            let (lo, hi) = if vals[0] <= vals[1] {
+                (vals[0], vals[1])
+            } else {
+                (vals[1], vals[0])
+            };
+            (lo, lo, hi, hi, false)
+        } else {
+            let mut min_raw = vals[0];
+            let mut max_raw = vals[0];
+            for &v in vals.iter() {
+                if v < min_raw {
+                    min_raw = v;
+                }
+                if v > max_raw {
+                    max_raw = v;
+                }
+            }
+            let mid = n / 2;
+            let (left, hi_ref, _) = vals.select_nth_unstable(mid);
+            let hi = *hi_ref;
+            if n % 2 == 1 {
+                (min_raw, hi, hi, max_raw, true)
+            } else {
+                let lo = left.iter().copied().max().unwrap_or(0);
+                (min_raw, lo, hi, max_raw, false)
+            }
+        };
+        if is_odd {
+            write_dec1_range_fast(dst, min_raw, hi_raw, max_raw);
+            return Ok(());
+        }
+        let sum = lo_raw as u64 + hi_raw as u64;
+        if sum % 2 == 0 {
+            write_dec1_range_fast(dst, min_raw, (sum / 2) as u32, max_raw);
+            return Ok(());
+        }
+        let mn = min_raw as f64 / 10.0;
+        let mx = max_raw as f64 / 10.0;
+        let md = (lo_raw as f64 / 10.0 + hi_raw as f64 / 10.0) * 0.5;
+        return write_range_stats(dst, mn, md, mx, 1);
+    }
     let scale = |v: u32| if div10 { v as f64 / 10.0 } else { v as f64 };
     let (mn, md, mx) = if n == 1 {
         let v = scale(vals[0]);
@@ -1637,6 +2198,169 @@ fn write_u32_slice_range(
     write_range_stats(dst, mn, md, mx, digits)
 }
 
+fn write_compact_samples_cols<T: std::borrow::Borrow<Sample>>(
+    dst: &mut Vec<u8>,
+    samples: &[T],
+    scratch: &mut Vec<u32>,
+    vdrift: i64,
+    has_fps: bool,
+) -> std::io::Result<()> {
+    if samples.len() == 1 {
+        let s = samples[0].borrow();
+        push_u64(dst, s.card_used_mb as u64);
+        dst.push(b',');
+        push_u64(dst, s.adapter_ded_mb as u64);
+        dst.push(b',');
+        push_u64(dst, s.target_local_mb as u64);
+        dst.push(b',');
+        push_u64(dst, s.target_shared_mb as u64);
+        dst.push(b',');
+        push_u64(dst, s.other_local_mb as u64);
+        dst.push(b',');
+        push_u64(dst, s.gpu_util_pct as u64);
+        dst.push(b',');
+        push_u64(dst, s.temp_c as u64);
+        dst.push(b',');
+        push_dec1_u32(dst, s.power_dw as u32);
+        dst.push(b',');
+        push_u64(dst, s.gpu_clock_mhz as u64);
+        dst.push(b',');
+        push_u64(dst, s.target_ram_ws_mb as u64);
+        dst.push(b',');
+        push_u64(dst, s.sys_ram_avail_mb as u64);
+        dst.push(b',');
+        push_dec1_u32(dst, s.target_cpu_dpct as u32);
+        dst.push(b',');
+        push_i64(dst, vdrift);
+        if has_fps {
+            dst.push(b',');
+            push_dec1_u32(dst, s.fps_dfps);
+            dst.push(b',');
+            push_dec1_u32(dst, s.frame_ms_max_d);
+        }
+        return Ok(());
+    }
+    if samples.len() == 2 {
+        let a = samples[0].borrow();
+        let b = samples[1].borrow();
+        #[inline]
+        fn pair_u64(dst: &mut Vec<u8>, x: u32, y: u32) {
+            let (lo, hi) = if x <= y {
+                (x as u64, y as u64)
+            } else {
+                (y as u64, x as u64)
+            };
+            write_u64_range_fast(dst, lo, (lo + hi + 1) / 2, hi);
+        }
+        #[inline]
+        fn pair_dec1(dst: &mut Vec<u8>, x: u32, y: u32) -> std::io::Result<()> {
+            let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+            let sum = lo as u64 + hi as u64;
+            if sum % 2 == 0 {
+                write_dec1_range_fast(dst, lo, (sum / 2) as u32, hi);
+                Ok(())
+            } else {
+                write_range_stats(
+                    dst,
+                    lo as f64 / 10.0,
+                    (lo as f64 / 10.0 + hi as f64 / 10.0) * 0.5,
+                    hi as f64 / 10.0,
+                    1,
+                )
+            }
+        }
+        pair_u64(dst, a.card_used_mb, b.card_used_mb);
+        dst.push(b',');
+        pair_u64(dst, a.adapter_ded_mb, b.adapter_ded_mb);
+        dst.push(b',');
+        pair_u64(dst, a.target_local_mb, b.target_local_mb);
+        dst.push(b',');
+        pair_u64(dst, a.target_shared_mb, b.target_shared_mb);
+        dst.push(b',');
+        pair_u64(dst, a.other_local_mb, b.other_local_mb);
+        dst.push(b',');
+        pair_u64(dst, a.gpu_util_pct as u32, b.gpu_util_pct as u32);
+        dst.push(b',');
+        pair_u64(dst, a.temp_c as u32, b.temp_c as u32);
+        dst.push(b',');
+        pair_dec1(dst, a.power_dw as u32, b.power_dw as u32)?;
+        dst.push(b',');
+        pair_u64(dst, a.gpu_clock_mhz as u32, b.gpu_clock_mhz as u32);
+        dst.push(b',');
+        pair_u64(dst, a.target_ram_ws_mb, b.target_ram_ws_mb);
+        dst.push(b',');
+        pair_u64(dst, a.sys_ram_avail_mb, b.sys_ram_avail_mb);
+        dst.push(b',');
+        pair_dec1(dst, a.target_cpu_dpct as u32, b.target_cpu_dpct as u32)?;
+        dst.push(b',');
+        push_i64(dst, vdrift);
+        if has_fps {
+            dst.push(b',');
+            pair_dec1(dst, a.fps_dfps, b.fps_dfps)?;
+            dst.push(b',');
+            match (a.frame_ms_max_d > 0, b.frame_ms_max_d > 0) {
+                (false, false) => dst.extend_from_slice(b"0.0"),
+                (true, false) => push_dec1_u32(dst, a.frame_ms_max_d),
+                (false, true) => push_dec1_u32(dst, b.frame_ms_max_d),
+                (true, true) => pair_dec1(dst, a.frame_ms_max_d, b.frame_ms_max_d)?,
+            }
+        }
+        return Ok(());
+    }
+
+    if scratch.capacity() < samples.len() {
+        scratch.reserve(samples.len() - scratch.capacity());
+    }
+    macro_rules! col {
+        ($getter:expr, $div10:expr, $digits:expr, $nz:expr) => {
+            scratch.clear();
+            scratch.extend(samples.iter().map(|s| $getter(s.borrow())));
+            write_u32_slice_range(dst, scratch, $div10, $digits, $nz)?;
+        };
+    }
+
+    col!(|x: &Sample| x.card_used_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.adapter_ded_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.target_local_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.target_shared_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.other_local_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.gpu_util_pct as u32, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.temp_c as u32, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.power_dw as u32, true, 1, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.gpu_clock_mhz as u32, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.target_ram_ws_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.sys_ram_avail_mb, false, 0, false);
+    dst.push(b',');
+    col!(|x: &Sample| x.target_cpu_dpct as u32, true, 1, false);
+    dst.push(b',');
+    push_i64(dst, vdrift);
+    if has_fps {
+        dst.push(b',');
+        col!(|x: &Sample| x.fps_dfps, true, 1, false);
+        dst.push(b',');
+        scratch.clear();
+        scratch.extend(
+            samples
+                .iter()
+                .map(|s| s.borrow().frame_ms_max_d)
+                .filter(|&v| v > 0),
+        );
+        write_u32_slice_range(dst, scratch, true, 1, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn finish_fmt_range<W: Write + ?Sized>(
     w: &mut W,
     scratch: &mut Vec<f64>,
@@ -1681,18 +2405,7 @@ fn finish_fmt_range<W: Write + ?Sized>(
     write_range_stats(w, mn, md, mx, digits)
 }
 
-fn write_fmt_range<W: Write + ?Sized, F: Fn(&Sample) -> f64>(
-    w: &mut W,
-    samples: &[&Sample],
-    scratch: &mut Vec<f64>,
-    getter: F,
-    digits: usize,
-) -> std::io::Result<()> {
-    scratch.clear();
-    scratch.extend(samples.iter().map(|s| getter(s)));
-    finish_fmt_range(w, scratch, digits)
-}
-
+#[cfg(test)]
 fn write_fmt_range_nonzero<W: Write + ?Sized, F: Fn(&Sample) -> f64>(
     w: &mut W,
     samples: &[&Sample],
@@ -1702,37 +2415,6 @@ fn write_fmt_range_nonzero<W: Write + ?Sized, F: Fn(&Sample) -> f64>(
 ) -> std::io::Result<()> {
     scratch.clear();
     scratch.extend(samples.iter().map(|s| getter(s)).filter(|&v| v > 0.0));
-    if scratch.is_empty() {
-        return if digits == 0 {
-            w.write_all(b"0")
-        } else {
-            w.write_all(b"0.0")
-        };
-    }
-    finish_fmt_range(w, scratch, digits)
-}
-
-fn write_fmt_range_slice<W: Write + ?Sized, F: Fn(&Sample) -> f64>(
-    w: &mut W,
-    samples: &[Sample],
-    scratch: &mut Vec<f64>,
-    getter: F,
-    digits: usize,
-) -> std::io::Result<()> {
-    scratch.clear();
-    scratch.extend(samples.iter().map(getter));
-    finish_fmt_range(w, scratch, digits)
-}
-
-fn write_fmt_range_slice_nonzero<W: Write + ?Sized, F: Fn(&Sample) -> f64>(
-    w: &mut W,
-    samples: &[Sample],
-    scratch: &mut Vec<f64>,
-    getter: F,
-    digits: usize,
-) -> std::io::Result<()> {
-    scratch.clear();
-    scratch.extend(samples.iter().map(getter).filter(|&v| v > 0.0));
     if scratch.is_empty() {
         return if digits == 0 {
             w.write_all(b"0")
@@ -1940,6 +2622,49 @@ fn write_compact_header<W: Write + ?Sized>(w: &mut W, has_fps: bool) -> std::io:
     }
 }
 
+#[inline]
+fn write_compact_row_prefix(
+    dst: &mut Vec<u8>,
+    kind: &str,
+    first_t_ms: u64,
+    last_t_ms: u64,
+    interval_ms: u32,
+    n: usize,
+) -> std::io::Result<()> {
+    let raw_dur_ms = last_t_ms.saturating_sub(first_t_ms);
+    let min_dur_ms = interval_ms as u64;
+    let dur_ms = raw_dur_ms.max(min_dur_ms);
+    if first_t_ms % 100 == 0
+        && last_t_ms % 100 == 0
+        && dur_ms % 100 == 0
+        && first_t_ms / 100 <= u32::MAX as u64
+        && last_t_ms / 100 <= u32::MAX as u64
+        && dur_ms / 100 <= u32::MAX as u64
+    {
+        dst.extend_from_slice(kind.as_bytes());
+        dst.push(b',');
+        push_dec1_u32(dst, (first_t_ms / 100) as u32);
+        dst.push(b',');
+        push_dec1_u32(dst, (last_t_ms / 100) as u32);
+        dst.push(b',');
+        push_dec1_u32(dst, (dur_ms / 100) as u32);
+        dst.push(b',');
+        push_u64(dst, n as u64);
+        dst.push(b',');
+        return Ok(());
+    }
+    let dur = (raw_dur_ms as f64 / 1000.0).max(min_dur_ms as f64 / 1000.0);
+    write!(
+        dst,
+        "{},{:.1},{:.1},{:.1},{},",
+        kind,
+        first_t_ms as f64 / 1000.0,
+        last_t_ms as f64 / 1000.0,
+        dur,
+        n
+    )
+}
+
 pub fn write_compact_csv(
     data: &VmonData,
     tol: &Tolerances,
@@ -1953,6 +2678,7 @@ pub fn write_compact_csv(
 
     let samples = &data.samples;
     if samples.is_empty() {
+        w.flush().map_err(|e| e.to_string())?;
         return Ok(CompactStats {
             raw_samples: 0,
             compact_segments: 0,
@@ -1964,6 +2690,7 @@ pub fn write_compact_csv(
 
     let min_steady = ((2000 / data.meta.interval_ms.max(1)) as usize).max(5);
     let debounce = debounce.max(1);
+    let int_tol = IntTols::from_tolerances(tol);
     let mut seg: Vec<&Sample> = Vec::new();
     let mut anchor = &samples[0];
     let mut pending_reason = "start".to_string();
@@ -1975,8 +2702,8 @@ pub fn write_compact_csv(
     let mut steady_samples = 0usize;
     let mut ev_cursor = 0usize;
     let mut cur_top_others = "";
-    let mut scratch: Vec<f64> = Vec::with_capacity(256);
-    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut scratch: Vec<u32> = Vec::with_capacity(256);
+    let mut out_buf: Vec<u8> = Vec::with_capacity(32 * 1024 + 512);
 
     let mut emit = |s: &[&Sample], reason: &str| -> Result<(), String> {
         if s.is_empty() {
@@ -1985,8 +2712,6 @@ pub fn write_compact_csv(
         let n = s.len();
         let first = s[0];
         let last = s[n - 1];
-        let dur = ((last.t_ms.saturating_sub(first.t_ms)) as f64 / 1000.0)
-            .max(data.meta.interval_ms as f64 / 1000.0);
         let kind = if n >= min_steady {
             steady_segments += 1;
             steady_samples += n;
@@ -2008,53 +2733,26 @@ pub fn write_compact_csv(
         let vdrift = (last.target_local_mb as i64) - (first.target_local_mb as i64);
 
         let mut write_row = || -> std::io::Result<()> {
-            line_buf.clear();
-            write!(
-                &mut line_buf,
-                "{},{:.1},{:.1},{:.1},{},",
+            out_buf.reserve(512);
+            write_compact_row_prefix(
+                &mut out_buf,
                 kind,
-                first.t_ms as f64 / 1000.0,
-                last.t_ms as f64 / 1000.0,
-                dur,
-                n
+                first.t_ms,
+                last.t_ms,
+                data.meta.interval_ms,
+                n,
             )?;
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.card_used_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.adapter_ded_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.target_local_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.target_shared_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.other_local_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.gpu_util_pct as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.temp_c as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.power_dw as f64 / 10.0, 1)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.gpu_clock_mhz as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.target_ram_ws_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.sys_ram_avail_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.target_cpu_dpct as f64 / 10.0, 1)?;
-            line_buf.push(b',');
-            push_i64(&mut line_buf, vdrift);
-            if has_fps {
-                line_buf.push(b',');
-                write_fmt_range(&mut line_buf, s, &mut scratch, |x| x.fps_dfps as f64 / 10.0, 1)?;
-                line_buf.push(b',');
-                write_fmt_range_nonzero(&mut line_buf, s, &mut scratch, |x| x.frame_ms_max_d as f64 / 10.0, 1)?;
+            write_compact_samples_cols(&mut out_buf, s, &mut scratch, vdrift, has_fps)?;
+            out_buf.push(b',');
+            push_csv_escaped_quoted(&mut out_buf, cur_top_others);
+            out_buf.push(b',');
+            push_csv_escaped_quoted(&mut out_buf, reason);
+            out_buf.push(b'\n');
+            if out_buf.len() >= 32 * 1024 {
+                w.write_all(&out_buf)?;
+                out_buf.clear();
             }
-            line_buf.push(b',');
-            push_csv_escaped_quoted(&mut line_buf, cur_top_others);
-            line_buf.push(b',');
-            push_csv_escaped_quoted(&mut line_buf, reason);
-            line_buf.push(b'\n');
-            w.write_all(&line_buf)
+            Ok(())
         };
         write_row().map_err(|e| e.to_string())
     };
@@ -2065,7 +2763,7 @@ pub fn write_compact_csv(
             anchor = cur;
             continue;
         }
-        if !has_deviation(anchor, cur, data.channel_mask, tol) {
+        if !has_deviation(anchor, cur, data.channel_mask, &int_tol) {
             streak = 0;
             seg.push(cur);
         } else {
@@ -2085,6 +2783,10 @@ pub fn write_compact_csv(
     }
     if !seg.is_empty() {
         emit(&seg, &pending_reason)?;
+    }
+    if !out_buf.is_empty() {
+        w.write_all(&out_buf).map_err(|e| e.to_string())?;
+        out_buf.clear();
     }
     w.flush().map_err(|e| e.to_string())?;
 
@@ -2191,6 +2893,7 @@ pub fn write_compact_csv_streaming(
 
     let min_steady = ((2000 / interval_ms.max(1)) as usize).max(5);
     let debounce = debounce.max(1);
+    let int_tol = IntTols::from_tolerances(tol);
 
     let mut seg = StreamingSegment::new();
     let mut anchor = Sample::default();
@@ -2207,22 +2910,18 @@ pub fn write_compact_csv_streaming(
     let mut next_samples: Vec<Sample> = Vec::with_capacity(256);
     let mut pending_events: VecDeque<EventRecord> = VecDeque::new();
     let mut cur_top_others = String::new();
-    let mut scratch: Vec<f64> = Vec::with_capacity(256);
-    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut scratch: Vec<u32> = Vec::with_capacity(256);
+    let mut out_buf: Vec<u8> = Vec::with_capacity(32 * 1024 + 512);
     let mut eof = false;
 
     let mut emit = |seg: &mut StreamingSegment,
                     pending_events: &mut VecDeque<EventRecord>,
                     reason: &str|
      -> std::io::Result<()> {
-        if seg.is_empty() {
+        let (Some(first), Some(last)) = (seg.first, seg.last) else {
             return Ok(());
-        }
+        };
         let n = seg.count;
-        let first = seg.first.unwrap();
-        let last = seg.last.unwrap();
-        let dur = ((last.t_ms.saturating_sub(first.t_ms)) as f64 / 1000.0)
-            .max(interval_ms as f64 / 1000.0);
         let kind = if n >= min_steady {
             steady_segments += 1;
             steady_samples += n;
@@ -2234,73 +2933,41 @@ pub fn write_compact_csv_streaming(
         };
         compact_segments += 1;
 
-        while let Some(ev) = pending_events.front() {
-            if ev.t_ms <= last.t_ms {
-                let ev = pending_events.pop_front().unwrap();
+        while pending_events.front().is_some_and(|ev| ev.t_ms <= last.t_ms) {
+            if let Some(ev) = pending_events.pop_front() {
                 if ev.kind == "top_others" {
                     cur_top_others = ev.data;
                 }
-            } else {
-                break;
             }
         }
 
         let vdrift = (last.target_local_mb as i64) - (first.target_local_mb as i64);
 
-        line_buf.clear();
-        write!(
-            &mut line_buf,
-            "{},{:.1},{:.1},{:.1},{},",
+        out_buf.reserve(512);
+        write_compact_row_prefix(
+            &mut out_buf,
             kind,
-            first.t_ms as f64 / 1000.0,
-            last.t_ms as f64 / 1000.0,
-            dur,
-            n
+            first.t_ms,
+            last.t_ms,
+            interval_ms,
+            n,
         )?;
 
         if !seg.in_overflow {
-            let s = &seg.samples;
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.card_used_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.adapter_ded_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.target_local_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.target_shared_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.other_local_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.gpu_util_pct as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.temp_c as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.power_dw as f64 / 10.0, 1)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.gpu_clock_mhz as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.target_ram_ws_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.sys_ram_avail_mb as f64, 0)?;
-            line_buf.push(b',');
-            write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.target_cpu_dpct as f64 / 10.0, 1)?;
-            line_buf.push(b',');
-            push_i64(&mut line_buf, vdrift);
-            if has_fps {
-                line_buf.push(b',');
-                write_fmt_range_slice(&mut line_buf, s, &mut scratch, |x| x.fps_dfps as f64 / 10.0, 1)?;
-                line_buf.push(b',');
-                write_fmt_range_slice_nonzero(&mut line_buf, s, &mut scratch, |x| x.frame_ms_max_d as f64 / 10.0, 1)?;
-            }
+            write_compact_samples_cols(&mut out_buf, &seg.samples, &mut scratch, vdrift, has_fps)?;
         } else if let Some(ref mut acc) = seg.overflow {
-            acc.write_all_cols(&mut line_buf, vdrift, has_fps)?;
+            acc.write_all_cols(&mut out_buf, vdrift, has_fps)?;
         }
 
-        line_buf.push(b',');
-        push_csv_escaped_quoted(&mut line_buf, &cur_top_others);
-        line_buf.push(b',');
-        push_csv_escaped_quoted(&mut line_buf, reason);
-        line_buf.push(b'\n');
-        w.write_all(&line_buf)?;
+        out_buf.push(b',');
+        push_csv_escaped_quoted(&mut out_buf, &cur_top_others);
+        out_buf.push(b',');
+        push_csv_escaped_quoted(&mut out_buf, reason);
+        out_buf.push(b'\n');
+        if out_buf.len() >= 32 * 1024 {
+            w.write_all(&out_buf)?;
+            out_buf.clear();
+        }
         seg.clear();
         Ok(())
     };
@@ -2319,7 +2986,7 @@ pub fn write_compact_csv_streaming(
                 anchor = cur;
                 continue;
             }
-            if !has_deviation(&anchor, &cur, channel_mask, tol) {
+            if !has_deviation(&anchor, &cur, channel_mask, &int_tol) {
                 streak = 0;
                 seg.push(cur, has_fps);
             } else {
@@ -2340,6 +3007,10 @@ pub fn write_compact_csv_streaming(
 
     if !seg.is_empty() {
         emit(&mut seg, &mut pending_events, &pending_reason)?;
+    }
+    if !out_buf.is_empty() {
+        w.write_all(&out_buf)?;
+        out_buf.clear();
     }
     w.flush()?;
 
@@ -2377,68 +3048,70 @@ fn write_slice_header<W: Write + ?Sized>(out: &mut W, has_fps: bool) -> std::io:
 }
 
 #[inline]
-fn write_slice_row<W: Write + ?Sized>(
-    out: &mut W,
-    line_buf: &mut Vec<u8>,
+fn append_slice_row(
+    chunk_buf: &mut Vec<u8>,
     ts_fmt: &mut EpochMsFormatter,
     start_epoch_ms: i64,
     s: &Sample,
     has_fps: bool,
 ) -> std::io::Result<()> {
-    line_buf.clear();
-    ts_fmt.write_to(line_buf, start_epoch_ms + s.t_ms as i64)?;
-    line_buf.push(b',');
-    push_u64(line_buf, s.t_ms);
-    line_buf.push(b',');
-    push_u64(line_buf, s.card_used_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.adapter_ded_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.target_local_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.target_shared_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.other_local_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.other_shared_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.gpu_util_pct as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.mem_util_pct as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.temp_c as u64);
-    line_buf.push(b',');
-    push_dec1_u32(line_buf, s.power_dw as u32);
-    line_buf.push(b',');
-    push_u64(line_buf, s.gpu_clock_mhz as u64);
-    line_buf.push(b',');
-    push_hex_u32(line_buf, s.throttle_mask);
-    line_buf.push(b',');
-    push_u64(line_buf, s.pcie_tx_kb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.pcie_rx_kb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.sys_ram_avail_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.target_ram_ws_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.target_ram_pm_mb as u64);
-    line_buf.push(b',');
-    push_u64(line_buf, s.target_handles as u64);
-    line_buf.push(b',');
-    push_dec1_u32(line_buf, s.target_cpu_dpct as u32);
+    chunk_buf.reserve(320);
+    ts_fmt.write_to(
+        chunk_buf,
+        start_epoch_ms.saturating_add(s.t_ms.min(i64::MAX as u64) as i64),
+    )?;
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.t_ms);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.card_used_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.adapter_ded_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.target_local_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.target_shared_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.other_local_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.other_shared_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.gpu_util_pct as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.mem_util_pct as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.temp_c as u64);
+    chunk_buf.push(b',');
+    push_dec1_u32(chunk_buf, s.power_dw as u32);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.gpu_clock_mhz as u64);
+    chunk_buf.push(b',');
+    push_hex_u32(chunk_buf, s.throttle_mask);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.pcie_tx_kb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.pcie_rx_kb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.sys_ram_avail_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.target_ram_ws_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.target_ram_pm_mb as u64);
+    chunk_buf.push(b',');
+    push_u64(chunk_buf, s.target_handles as u64);
+    chunk_buf.push(b',');
+    push_dec1_u32(chunk_buf, s.target_cpu_dpct as u32);
     if has_fps {
-        line_buf.push(b',');
-        push_dec1_u32(line_buf, s.fps_dfps);
-        line_buf.push(b',');
-        push_dec1_u32(line_buf, s.frame_ms_avg_d);
-        line_buf.push(b',');
-        push_dec1_u32(line_buf, s.frame_ms_max_d);
-        line_buf.push(b',');
-        push_u64(line_buf, s.present_count as u64);
+        chunk_buf.push(b',');
+        push_dec1_u32(chunk_buf, s.fps_dfps);
+        chunk_buf.push(b',');
+        push_dec1_u32(chunk_buf, s.frame_ms_avg_d);
+        chunk_buf.push(b',');
+        push_dec1_u32(chunk_buf, s.frame_ms_max_d);
+        chunk_buf.push(b',');
+        push_u64(chunk_buf, s.present_count as u64);
     }
-    line_buf.push(b'\n');
-    out.write_all(line_buf)
+    chunk_buf.push(b'\n');
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -2453,17 +3126,17 @@ pub fn write_slice_csv<W: Write>(
     write_slice_header(&mut out, has_fps).map_err(|e| e.to_string())?;
 
     let mut ts_fmt = EpochMsFormatter::new();
-    let mut line_buf = Vec::with_capacity(256);
+    let mut chunk_buf = Vec::with_capacity(32 * 1024 + 512);
     for s in win {
-        write_slice_row(
-            &mut out,
-            &mut line_buf,
-            &mut ts_fmt,
-            data.meta.start_epoch_ms,
-            s,
-            has_fps,
-        )
-        .map_err(|e| e.to_string())?;
+        append_slice_row(&mut chunk_buf, &mut ts_fmt, data.meta.start_epoch_ms, s, has_fps)
+            .map_err(|e| e.to_string())?;
+        if chunk_buf.len() >= 32 * 1024 {
+            out.write_all(&chunk_buf).map_err(|e| e.to_string())?;
+            chunk_buf.clear();
+        }
+    }
+    if !chunk_buf.is_empty() {
+        out.write_all(&chunk_buf).map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(win.len())
@@ -2483,12 +3156,17 @@ pub fn write_slice_csv_streaming(
     let min_ms = from_s.map(|s| (s * 1000.0) as u64).unwrap_or(0);
     let max_ms = to_s.map(|s| (s * 1000.0) as u64).unwrap_or(u64::MAX);
 
+    if min_ms > max_ms {
+        out.flush()?;
+        return Ok(0);
+    }
+
     if min_ms > 0 {
         let _ = reader.seek_to_time_ms(min_ms)?;
     }
 
     let mut ts_fmt = EpochMsFormatter::new();
-    let mut line_buf = Vec::with_capacity(256);
+    let mut chunk_buf = Vec::with_capacity(32 * 1024 + 512);
     let mut samples_buf: Vec<Sample> = Vec::with_capacity(256);
     let mut rows = 0usize;
 
@@ -2511,14 +3189,11 @@ pub fn write_slice_csv_streaming(
                     if s.t_ms > max_ms {
                         break 'blocks;
                     }
-                    write_slice_row(
-                        out,
-                        &mut line_buf,
-                        &mut ts_fmt,
-                        start_epoch_ms,
-                        s,
-                        has_fps,
-                    )?;
+                    append_slice_row(&mut chunk_buf, &mut ts_fmt, start_epoch_ms, s, has_fps)?;
+                    if chunk_buf.len() >= 32 * 1024 {
+                        out.write_all(&chunk_buf)?;
+                        chunk_buf.clear();
+                    }
                     rows += 1;
                 }
             }
@@ -2529,6 +3204,9 @@ pub fn write_slice_csv_streaming(
         }
     }
 
+    if !chunk_buf.is_empty() {
+        out.write_all(&chunk_buf)?;
+    }
     out.flush()?;
     Ok(rows)
 }
@@ -2586,7 +3264,7 @@ mod tests {
             luid: None,
             zstd_level: 3,
         };
-        let p = dir.join("ivmon_test_stream_analyze.vmon");
+        let p = dir.join(format!("ivmon_test_stream_analyze_{}.vmon", std::process::id()));
         let b1: Vec<Sample> = (1..=6)
             .map(|i| Sample {
                 t_ms: i * 100,
@@ -2629,8 +3307,8 @@ mod tests {
         assert_eq!(mem_slice, str_slice);
 
         let tol = Tolerances::default();
-        let c_mem_path = dir.join("ivmon_test_compact_mem.csv");
-        let c_str_path = dir.join("ivmon_test_compact_str.csv");
+        let c_mem_path = dir.join(format!("ivmon_test_compact_mem_{}.csv", std::process::id()));
+        let c_str_path = dir.join(format!("ivmon_test_compact_str_{}.csv", std::process::id()));
         let st_mem = write_compact_csv(&data, &tol, 1, &c_mem_path).unwrap();
         let st_str = write_compact_csv_streaming(&p, &c_str_path, &tol, 1).unwrap();
         assert_eq!(st_mem.raw_samples, st_str.raw_samples);
@@ -2667,7 +3345,7 @@ mod tests {
             zstd_level: 3,
         };
 
-        let p = dir.join("ivmon_test_stream_summary.vmon");
+        let p = dir.join(format!("ivmon_test_stream_summary_{}.vmon", std::process::id()));
         let make_sample = |i: u64| -> Sample {
             let hitch = match i {
                 5 => 750,
@@ -2769,6 +3447,7 @@ mod tests {
             assert_eq!(a.bytes_per_sample, b.bytes_per_sample);
             assert_eq!(a.fps, b.fps);
             assert_eq!(a.top_hitches, b.top_hitches);
+            assert_eq!(a.hitch_summary, b.hitch_summary);
             assert_eq!(a.metrics.len(), b.metrics.len());
             for (k, va) in &a.metrics {
                 let vb = b.metrics.get(k).unwrap_or_else(|| panic!("missing metric {k}"));
@@ -2824,7 +3503,7 @@ mod tests {
             luid: None,
             zstd_level: 3,
         };
-        let p = dir.join("ivmon_test_compact_overflow.vmon");
+        let p = dir.join(format!("ivmon_test_compact_overflow_{}.vmon", std::process::id()));
         let samples: Vec<Sample> = (1..=4205)
             .map(|i| Sample {
                 t_ms: i * 100,
@@ -2857,8 +3536,8 @@ mod tests {
 
         let data = read_vmon(&p).unwrap();
         let tol = Tolerances::default();
-        let c_mem_path = dir.join("ivmon_test_overflow_mem.csv");
-        let c_str_path = dir.join("ivmon_test_overflow_str.csv");
+        let c_mem_path = dir.join(format!("ivmon_test_overflow_mem_{}.csv", std::process::id()));
+        let c_str_path = dir.join(format!("ivmon_test_overflow_str_{}.csv", std::process::id()));
         let st_mem = write_compact_csv(&data, &tol, 1, &c_mem_path).unwrap();
         let st_str = write_compact_csv_streaming(&p, &c_str_path, &tol, 1).unwrap();
         assert_eq!(st_mem.raw_samples, 4205);
@@ -2872,5 +3551,415 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&c_mem_path);
         let _ = std::fs::remove_file(&c_str_path);
+    }
+
+    #[test]
+    fn empty_recording_streaming_summary_compact_and_slice() {
+        use crate::storage::codec::{VmonMeta, VmonWriter, CH_ALL};
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.3.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: format_epoch_ms(1_700_000_000_000),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game".to_string()),
+            target_pid: Some(1),
+            gpu_name: None,
+            card_total_mb: 8192,
+            luid: None,
+            zstd_level: 3,
+        };
+        let p = dir.join(format!("ivmon_empty_analyze_{}.vmon", std::process::id()));
+        {
+            let w = VmonWriter::create(&p, CH_ALL, &meta, 3).unwrap();
+            w.finish().unwrap();
+        }
+        let rep = build_summary_streaming(&p, None, None, None).unwrap();
+        assert_eq!(rep.samples, 0);
+        assert_eq!(rep.duration_s, 0.0);
+        assert_eq!(rep.actual_hz, 0.0);
+        assert_eq!(rep.bytes_per_sample, 0.0);
+        assert!(rep.metrics.is_empty());
+        assert!(rep.top_hitches.is_empty());
+        assert!(rep.hitch_summary.is_none());
+
+        let compact_p = dir.join(format!("ivmon_empty_compact_{}.csv", std::process::id()));
+        let cst = write_compact_csv_streaming(&p, &compact_p, &Tolerances::default(), 1).unwrap();
+        assert_eq!(cst.raw_samples, 0);
+        assert_eq!(cst.compact_segments, 0);
+
+        let mut slice_out = Vec::new();
+        let rows = write_slice_csv_streaming(&p, &mut slice_out, None, None).unwrap();
+        assert_eq!(rows, 0);
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&compact_p);
+    }
+
+    #[test]
+    fn hitch_clusters_group_bursts_and_match_in_memory() {
+        use crate::storage::codec::{read_vmon, VmonMeta, VmonWriter, CH_FPS, CH_GPU};
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.3.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: format_epoch_ms(1_700_000_000_000),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game".to_string()),
+            target_pid: Some(77),
+            gpu_name: None,
+            card_total_mb: 8192,
+            luid: None,
+            zstd_level: 3,
+        };
+        let p = dir.join(format!("ivmon_hitch_clusters_{}.vmon", std::process::id()));
+        let samples: Vec<Sample> = (1..=65)
+            .map(|i| {
+                // Burst 1: t=1.0s..1.2s (3 consecutive ticks, GPU 95..98%)
+                // Burst 2: t=3.0s and t=3.4s (gap 400ms <= 500ms, CPU stall GPU 12..15%)
+                // Isolated: t=6.0s (1 tick)
+                let (ft, fps, gpu) = match i {
+                    10 => (650, 420, 95),
+                    11 => (1250, 200, 98),
+                    12 => (700, 380, 96),
+                    30 => (900, 300, 15),
+                    34 => (1800, 140, 12),
+                    60 => (550, 500, 80),
+                    _ => (167, 600, 75),
+                };
+                Sample {
+                    t_ms: i * 100,
+                    dt_ms: 100,
+                    card_used_mb: 4000,
+                    gpu_util_pct: gpu,
+                    fps_dfps: fps,
+                    frame_ms_max_d: ft,
+                    present_count: 6,
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        {
+            let mut w = VmonWriter::create(&p, CH_GPU | CH_FPS, &meta, 3).unwrap();
+            for chunk in samples.chunks(20) {
+                w.write_sample_block(chunk).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        let data = read_vmon(&p).unwrap();
+        let mem = build_summary(&data, None, None, None);
+        let str_rep = build_summary_streaming(&p, None, None, None).unwrap();
+        assert_eq!(mem.hitch_summary, str_rep.hitch_summary);
+
+        let hs = str_rep.hitch_summary.expect("hitch_summary should be Some");
+        assert_eq!(hs.hitch_ticks_50ms, 6);
+        assert_eq!(hs.hitch_ticks_100ms, 2);
+        assert_eq!(hs.cluster_count, 3);
+        assert_eq!(hs.top_clusters.len(), 3);
+        // Top cluster by peak_ms is Burst 2 (180.0ms)
+        assert_eq!(hs.top_clusters[0].peak_ms, 180.0);
+        assert_eq!(hs.top_clusters[0].ticks, 2);
+        assert_eq!(hs.top_clusters[0].start_s, 3.0);
+        assert_eq!(hs.top_clusters[0].end_s, 3.4);
+        assert_eq!(hs.top_clusters[0].duration_s, 0.4);
+        assert_eq!(hs.top_clusters[0].avg_fps, 22.0);
+        assert_eq!(hs.top_clusters[0].gpu_util_min, 12);
+        assert_eq!(hs.top_clusters[0].gpu_util_max, 15);
+        // Second cluster is Burst 1 (125.0ms)
+        assert_eq!(hs.top_clusters[1].peak_ms, 125.0);
+        assert_eq!(hs.top_clusters[1].ticks, 3);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn windowed_summary_without_index_and_inverted_window() {
+        use crate::storage::codec::{read_vmon, VmonMeta, VmonWriter, CH_GPU};
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.3.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: format_epoch_ms(1_700_000_000_000),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game".to_string()),
+            target_pid: Some(10),
+            gpu_name: None,
+            card_total_mb: 8192,
+            luid: None,
+            zstd_level: 3,
+        };
+        let p = dir.join(format!("ivmon_unindexed_win_{}.vmon", std::process::id()));
+        let make_blk = |start: u64, end: u64| -> Vec<Sample> {
+            (start..=end)
+                .map(|i| Sample {
+                    t_ms: i * 100,
+                    dt_ms: 100,
+                    card_used_mb: 2000 + i as u32 * 10,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        {
+            let mut w = VmonWriter::create(&p, CH_GPU, &meta, 3).unwrap();
+            w.write_sample_block(&make_blk(1, 5)).unwrap();
+            w.write_sample_block(&make_blk(6, 10)).unwrap();
+            w.write_sample_block(&make_blk(11, 15)).unwrap();
+            w.finish().unwrap();
+        }
+        // Strip trailing VIDX index (4 + 3*20 + 12 + 5 = 81 bytes) to force unindexed scan
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &bytes[..bytes.len() - 81]).unwrap();
+
+        let data = read_vmon(&p).unwrap();
+        let mem = build_summary(&data, Some(0.7), Some(1.2), None);
+        let str_rep = build_summary_streaming(&p, Some(0.7), Some(1.2), None).unwrap();
+        assert_eq!(str_rep.samples, 6);
+        assert_eq!(mem.bytes_per_sample, str_rep.bytes_per_sample);
+        assert_eq!(mem.metrics["card_used_mb"].med, str_rep.metrics["card_used_mb"].med);
+
+        // Inverted window from_s > to_s yields 0 samples cleanly
+        let inv = build_summary_streaming(&p, Some(1.2), Some(0.4), None).unwrap();
+        assert_eq!(inv.samples, 0);
+        let mut slice_out = Vec::new();
+        assert_eq!(
+            write_slice_csv_streaming(&p, &mut slice_out, Some(1.2), Some(0.4)).unwrap(),
+            0
+        );
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn fast_integer_and_dec1_csv_formatting_matches_exact() {
+        let mut buf = Vec::new();
+        for v in [0u64, 1, 9, 10, 42, 99, 100, 105, 999, 1000, 12345, 9876543210] {
+            buf.clear();
+            push_u64(&mut buf, v);
+            assert_eq!(std::str::from_utf8(&buf).unwrap(), v.to_string());
+        }
+
+        // Verify div10 odd, even-exact, and even-half-tenth rounding match reference write_range_stats
+        for vals in [
+            vec![100u32],
+            vec![100, 102],
+            vec![100, 101],
+            vec![201, 204],
+            vec![150, 151, 155],
+            vec![150, 151, 152, 153],
+        ] {
+            let mut a = vals.clone();
+            let mut fast_buf = Vec::new();
+            write_u32_slice_range(&mut fast_buf, &mut a, true, 1, false).unwrap();
+
+            let mut sorted = vals.clone();
+            sorted.sort_unstable();
+            let n = sorted.len();
+            let mn = sorted[0] as f64 / 10.0;
+            let mx = sorted[n - 1] as f64 / 10.0;
+            let md = if n % 2 == 1 {
+                sorted[n / 2] as f64 / 10.0
+            } else {
+                (sorted[n / 2 - 1] as f64 / 10.0 + sorted[n / 2] as f64 / 10.0) * 0.5
+            };
+            let mut ref_buf = Vec::new();
+            write_range_stats(&mut ref_buf, mn, md, mx, 1).unwrap();
+            assert_eq!(fast_buf, ref_buf, "mismatch for {:?}", vals);
+        }
+    }
+
+    #[test]
+    fn edge_cases_one_sample_all_zero_and_nofps_produce_valid_json_and_csv() {
+        use crate::storage::codec::{read_vmon, VmonMeta, VmonWriter, CH_CPU, CH_GPU, CH_RAM};
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.3.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: format_epoch_ms(1_700_000_000_000),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game.exe".to_string()),
+            target_pid: Some(12),
+            gpu_name: None,
+            card_total_mb: 8192,
+            luid: None,
+            zstd_level: 3,
+        };
+
+        // 1. 1-sample all-zero --no-fps recording
+        let p_one = dir.join(format!("ivmon_one_zero_{}.vmon", std::process::id()));
+        {
+            let mut w = VmonWriter::create(&p_one, CH_GPU | CH_RAM | CH_CPU, &meta, 3).unwrap();
+            w.write_sample_block(&[Sample::default()]).unwrap();
+            w.finish().unwrap();
+        }
+        let d_one = read_vmon(&p_one).unwrap();
+        let rep_mem = build_summary(&d_one, None, None, None);
+        let rep_str = build_summary_streaming(&p_one, None, None, None).unwrap();
+        assert_eq!(rep_str.samples, 1);
+        assert_eq!(rep_str.duration_s, 0.0);
+        assert_eq!(rep_str.actual_hz, 0.0);
+        assert!(rep_str.fps.is_none());
+        assert!(rep_str.hitch_summary.is_none());
+        assert_eq!(rep_mem.metrics["card_used_mb"].med, rep_str.metrics["card_used_mb"].med);
+
+        let json_one = serde_json::to_string_pretty(&rep_str).unwrap();
+        assert!(!json_one.contains("NaN") && !json_one.contains("-0.0"));
+
+        let c_mem = dir.join(format!("ivmon_one_mem_{}.csv", std::process::id()));
+        let c_str = dir.join(format!("ivmon_one_str_{}.csv", std::process::id()));
+        let st_mem = write_compact_csv(&d_one, &Tolerances::default(), 1, &c_mem).unwrap();
+        let st_str = write_compact_csv_streaming(&p_one, &c_str, &Tolerances::default(), 1).unwrap();
+        assert_eq!(st_mem.raw_samples, 1);
+        assert_eq!(st_str.raw_samples, 1);
+        assert_eq!(std::fs::read(&c_mem).unwrap(), std::fs::read(&c_str).unwrap());
+
+        let mut sl_out = Vec::new();
+        assert_eq!(write_slice_csv_streaming(&p_one, &mut sl_out, None, None).unwrap(), 1);
+
+        // 2. Multi-sample all-zero --no-fps recording
+        let p_zeros = dir.join(format!("ivmon_all_zeros_{}.vmon", std::process::id()));
+        {
+            let mut w = VmonWriter::create(&p_zeros, CH_GPU | CH_RAM | CH_CPU, &meta, 3).unwrap();
+            let zeros = vec![Sample { dt_ms: 100, ..Default::default() }; 10];
+            w.write_sample_block(&zeros).unwrap();
+            w.finish().unwrap();
+        }
+        let rep_zeros = build_summary_streaming(&p_zeros, None, None, None).unwrap();
+        assert_eq!(rep_zeros.samples, 10);
+        assert_eq!(rep_zeros.metrics["card_used_mb"].avg, 0.0);
+        assert_eq!(rep_zeros.metrics["target_cpu_pct"].max, 0.0);
+        let json_zeros = serde_json::to_string_pretty(&rep_zeros).unwrap();
+        assert!(!json_zeros.contains("NaN") && !json_zeros.contains("-0.0"));
+        let val_zeros: serde_json::Value = serde_json::from_str(&json_zeros).unwrap();
+        for (_k, stat) in val_zeros["metrics"].as_object().unwrap() {
+            for field in ["min", "p10", "med", "avg", "p90", "max"] {
+                assert!(stat[field].is_f64(), "metric field {field} must be finite f64");
+            }
+        }
+
+        let _ = std::fs::remove_file(&p_one);
+        let _ = std::fs::remove_file(&p_zeros);
+        let _ = std::fs::remove_file(&c_mem);
+        let _ = std::fs::remove_file(&c_str);
+    }
+
+    #[test]
+    fn multiblock_streaming_compact_matches_in_memory_byte_for_byte() {
+        use crate::storage::codec::{read_vmon, VmonMeta, VmonWriter, CH_ALL, CH_CPU, CH_GPU, CH_RAM, CH_VRAM_PROC};
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        let meta = VmonMeta {
+            tool_version: "0.3.0".to_string(),
+            start_epoch_ms: 1_700_000_000_000,
+            start_ts: format_epoch_ms(1_700_000_000_000),
+            interval_ms: 100,
+            slow_ms: 1000,
+            target_proc: Some("game.exe".to_string()),
+            target_pid: Some(555),
+            gpu_name: Some("RTX 4080".to_string()),
+            card_total_mb: 16384,
+            luid: None,
+            zstd_level: 3,
+        };
+
+        let mut tol = Tolerances::default();
+        tol.apply_overrides("vram=48.5,gpu=8.0,fps=4.5").unwrap();
+
+        // Build multi-block trace with 1-sample, 2-sample, brief (3-sample), steady (>5 sample),
+        // and cross-block debounce transitions + interleaved top_others event blocks.
+        let mut samples = Vec::new();
+        for i in 1..=120u64 {
+            let (card, vram, gpu, fps, ft) = match i {
+                1..=10 => (4000, 3000, 60, 600, if i % 2 == 0 { 167 } else { 0 }), // steady
+                11 => (4500, 3500, 90, 450, 222),                                 // 1-sample event (with debounce=1)
+                12..=13 => (4200, 3200, 72, 550, 182),                            // 2-sample event
+                14..=16 => (4700, 3700, 95, 380, 263),                            // 3-sample brief
+                17..=40 => (3900 + (i as u32 % 4), 2900, 55, 620, 161),           // steady across block boundary
+                41..=43 => (4300, 3300, 88, 490, 204),                            // brief
+                _ => (3950, 2950, 58, 610, if i % 3 == 0 { 165 } else { 0 }),      // long steady
+            };
+            samples.push(Sample {
+                t_ms: i * 100,
+                dt_ms: 100,
+                card_used_mb: card,
+                adapter_ded_mb: card - 100,
+                target_local_mb: vram,
+                target_shared_mb: 256,
+                other_local_mb: 400,
+                gpu_util_pct: gpu,
+                temp_c: 64,
+                power_dw: 2150 + (i as u16 % 3),
+                gpu_clock_mhz: 2550,
+                target_ram_ws_mb: 4096,
+                sys_ram_avail_mb: 16384,
+                target_cpu_dpct: 280 + (i as u16 % 4),
+                fps_dfps: fps,
+                frame_ms_max_d: ft,
+                ..Default::default()
+            });
+        }
+
+        for (tag, mask, debounce) in [
+            ("all_d1", CH_ALL, 1usize),
+            ("all_d2", CH_ALL, 2usize),
+            ("nofps_d2", CH_GPU | CH_VRAM_PROC | CH_RAM | CH_CPU, 2usize),
+        ] {
+            let p = dir.join(format!("ivmon_mb_cmp_{}_{tag}.vmon", std::process::id()));
+            {
+                let mut w = VmonWriter::create(&p, mask, &meta, 3).unwrap();
+                for (bi, chunk) in samples.chunks(18).enumerate() {
+                    w.write_sample_block(chunk).unwrap();
+                    w.write_event_block(&[EventRecord {
+                        t_ms: chunk.last().unwrap().t_ms,
+                        kind: "top_others".to_string(),
+                        data: format!("dwm:{}MB|chrome:{}MB", 50 + bi, 120 + bi),
+                    }])
+                    .unwrap();
+                }
+                w.finish().unwrap();
+            }
+
+            let data = read_vmon(&p).unwrap();
+            let c_mem = dir.join(format!("ivmon_mb_mem_{}_{tag}.csv", std::process::id()));
+            let c_str = dir.join(format!("ivmon_mb_str_{}_{tag}.csv", std::process::id()));
+            let st_mem = write_compact_csv(&data, &tol, debounce, &c_mem).unwrap();
+            let st_str = write_compact_csv_streaming(&p, &c_str, &tol, debounce).unwrap();
+            assert_eq!(st_mem.raw_samples, st_str.raw_samples);
+            assert_eq!(st_mem.compact_segments, st_str.compact_segments);
+            assert_eq!(st_mem.steady_segments, st_str.steady_segments);
+            assert_eq!(
+                std::fs::read(&c_mem).unwrap(),
+                std::fs::read(&c_str).unwrap(),
+                "byte mismatch for {tag}"
+            );
+
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&c_mem);
+            let _ = std::fs::remove_file(&c_str);
+        }
     }
 }

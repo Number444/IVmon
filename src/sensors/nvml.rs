@@ -61,6 +61,7 @@ pub struct NvmlSensor {
     cached_power_dw: Cell<u32>,
     cached_throttle_mask: Cell<u32>,
     throttle_cached: Cell<bool>,
+    ext_fail_streak: Cell<u8>,
 }
 
 unsafe impl Send for NvmlSensor {}
@@ -149,6 +150,7 @@ impl NvmlSensor {
                 cached_power_dw: Cell::new(0),
                 cached_throttle_mask: Cell::new(0),
                 throttle_cached: Cell::new(false),
+                ext_fail_streak: Cell::new(0),
             })
         }
     }
@@ -171,19 +173,33 @@ impl NvmlSensor {
             }
             let now = Instant::now();
             let need_throttle = include_ext && !self.throttle_cached.get();
+            // 80ms threshold: tolerates +-20ms scheduling jitter at 10Hz while still rate-limiting 20Hz to ~10Hz
             let should_refresh = match self.last_ext_at.get() {
                 None => true,
-                Some(prev) => now.duration_since(prev) >= Duration::from_millis(90),
+                Some(prev) => now.duration_since(prev) >= Duration::from_millis(80),
             };
             if should_refresh || need_throttle {
                 if should_refresh {
                     let mut temp = 0u32;
-                    if (self.fn_get_temp)(self.device, 0, &mut temp) == 0 {
+                    let temp_ok = (self.fn_get_temp)(self.device, 0, &mut temp) == 0;
+                    if temp_ok {
                         self.cached_temp_c.set(temp);
                     }
                     let mut pwr_mw = 0u32;
-                    if (self.fn_get_power)(self.device, &mut pwr_mw) == 0 {
-                        self.cached_power_dw.set((pwr_mw + 50) / 100); // milliwatts -> 0.1 W
+                    let pwr_ok = (self.fn_get_power)(self.device, &mut pwr_mw) == 0;
+                    if pwr_ok {
+                        self.cached_power_dw.set(mw_to_decawatt(pwr_mw));
+                    }
+                    if temp_ok || pwr_ok {
+                        self.ext_fail_streak.set(0);
+                    } else {
+                        let streak = self.ext_fail_streak.get().saturating_add(1);
+                        self.ext_fail_streak.set(streak);
+                        if streak >= 5 {
+                            self.cached_temp_c.set(0);
+                            self.cached_power_dw.set(0);
+                            self.cached_throttle_mask.set(0);
+                        }
                     }
                     self.last_ext_at.set(Some(now));
                     if !include_ext {
@@ -231,6 +247,11 @@ impl Drop for NvmlSensor {
     }
 }
 
+#[inline]
+fn mw_to_decawatt(pwr_mw: u32) -> u32 {
+    pwr_mw.saturating_add(50) / 100
+}
+
 pub fn decode_throttle_reasons(mask: u32) -> Vec<&'static str> {
     let mut v = Vec::new();
     if mask & 0x0000_0001 != 0 { v.push("GpuIdle"); }
@@ -243,4 +264,30 @@ pub fn decode_throttle_reasons(mask: u32) -> Vec<&'static str> {
     if mask & 0x0000_0080 != 0 { v.push("HwPowerBrake"); }
     if mask & 0x0000_0100 != 0 { v.push("DisplayClock"); }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mw_to_decawatt_rounds_and_saturates() {
+        assert_eq!(mw_to_decawatt(0), 0);
+        assert_eq!(mw_to_decawatt(74_149), 741);
+        assert_eq!(mw_to_decawatt(74_150), 742);
+        assert_eq!(mw_to_decawatt(u32::MAX), u32::MAX / 100);
+    }
+
+    #[test]
+    fn decode_throttle_reasons_maps_known_bits() {
+        assert!(decode_throttle_reasons(0).is_empty());
+        assert_eq!(
+            decode_throttle_reasons(0x0000_0025),
+            vec!["GpuIdle", "SwPowerCap", "SwThermal"]
+        );
+        assert_eq!(
+            decode_throttle_reasons(0x8000_0008),
+            vec!["HwSlowdown"]
+        );
+    }
 }

@@ -3,9 +3,12 @@ use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
 };
 
 const MAX_PARTIAL_BYTES: usize = 64 * 1024;
@@ -30,12 +33,36 @@ pub struct LogRule {
 pub struct LogTailer {
     path: PathBuf,
     offset: u64,
+    file_id: Option<(u32, u32, u32)>,
     read_buf: Vec<u8>,
     partial_bytes: Vec<u8>,
+    skip_until_newline: bool,
     rules: Vec<LogRule>,
     vodka_mode: bool,
     vodka_hitch_re: Option<Regex>,
     vodka_cardmem_re: Option<Regex>,
+}
+
+fn query_file_id(file: &std::fs::File) -> Option<(u32, u32, u32)> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+    if ok != 0 {
+        Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    } else {
+        None
+    }
+}
+
+fn open_shared_read(path: &PathBuf) -> Option<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+        .ok()
 }
 
 impl LogTailer {
@@ -53,16 +80,29 @@ impl LogTailer {
             });
         }
         // Start at current EOF so we only record new events during this session
-        let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let (offset, file_id) = match open_shared_read(&path) {
+            Some(f) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                (len, query_file_id(&f))
+            }
+            None => (
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                None,
+            ),
+        };
         let vodka_hitch_re = if vodka_preset {
             Some(
-                Regex::new(r"hitch:.*?(?:dt_ms=|\b)([0-9]+(?:\.[0-9]+)?)(?:\s*ms|\b)").unwrap(),
+                Regex::new(r"hitch:.*?(?:dt_ms=|\b)([0-9]+(?:\.[0-9]+)?)(?:\s*ms|\b)")
+                    .map_err(|e| format!("internal vodka hitch regex error: {e}"))?,
             )
         } else {
             None
         };
         let vodka_cardmem_re = if vodka_preset {
-            Some(Regex::new(r"cardmem.*?(?:\bL|level=)([34])\b").unwrap())
+            Some(
+                Regex::new(r"cardmem.*?(?:\bL|level=)([34])\b")
+                    .map_err(|e| format!("internal vodka cardmem regex error: {e}"))?,
+            )
         } else {
             None
         };
@@ -70,8 +110,10 @@ impl LogTailer {
         Ok(Self {
             path,
             offset,
+            file_id,
             read_buf: Vec::new(),
             partial_bytes: Vec::new(),
+            skip_until_newline: false,
             rules,
             vodka_mode: vodka_preset,
             vodka_hitch_re,
@@ -85,8 +127,11 @@ impl LogTailer {
             let line_end = consumed + rel_pos;
             let mut line_bytes = &buf[consumed..line_end];
             consumed = line_end + 1;
-            if line_bytes.last() == Some(&b'\r') {
+            while line_bytes.last() == Some(&b'\r') {
                 line_bytes = &line_bytes[..line_bytes.len() - 1];
+            }
+            if let Some(stripped) = line_bytes.strip_prefix(b"\xEF\xBB\xBF") {
+                line_bytes = stripped;
             }
             if line_bytes.is_empty() {
                 continue;
@@ -99,12 +144,14 @@ impl LogTailer {
                 if let Some(re) = &self.vodka_hitch_re {
                     if line.contains("hitch:") {
                         if let Some(cap) = re.captures(&line) {
-                            if let Ok(ms) = cap[1].parse::<f64>() {
-                                if ms >= 100.0 {
-                                    out.push((
-                                        "vodka_hitch".to_string(),
-                                        truncate_utf8(&line, 180),
-                                    ));
+                            if let Some(ms_str) = cap.get(1).map(|m| m.as_str()) {
+                                if let Ok(ms) = ms_str.parse::<f64>() {
+                                    if ms >= 100.0 {
+                                        out.push((
+                                            "vodka_hitch".to_string(),
+                                            truncate_utf8(&line, 180),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -113,8 +160,9 @@ impl LogTailer {
                 if let Some(re) = &self.vodka_cardmem_re {
                     if line.contains("cardmem") {
                         if let Some(cap) = re.captures(&line) {
-                            let lvl = &cap[1];
-                            out.push((format!("vodka_L{lvl}"), truncate_utf8(&line, 180)));
+                            if let Some(lvl) = cap.get(1).map(|m| m.as_str()) {
+                                out.push((format!("vodka_L{lvl}"), truncate_utf8(&line, 180)));
+                            }
                         }
                     }
                 }
@@ -134,27 +182,41 @@ impl LogTailer {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             return out;
         };
-        let len = meta.len();
+        let mut len = meta.len();
         if len < self.offset {
-            // Log rotated or truncated
+            // Log rotated or truncated in-place
             self.offset = 0;
             self.partial_bytes.clear();
+            self.skip_until_newline = false;
         }
         if len == self.offset {
             return out;
         }
-        let to_read = (len - self.offset).min(MAX_READ_CHUNK as u64) as usize;
-        let Ok(mut f) = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(&self.path)
-        else {
+        let Some(mut f) = open_shared_read(&self.path) else {
             return out;
         };
+        // Detect Windows log rotation/recreation even when new file length >= previous offset
+        if let Some(fid) = query_file_id(&f) {
+            if self.file_id.is_some() && self.file_id != Some(fid) {
+                self.offset = 0;
+                self.partial_bytes.clear();
+                self.skip_until_newline = false;
+                if let Ok(m) = f.metadata() {
+                    len = m.len();
+                }
+            }
+            self.file_id = Some(fid);
+        }
+        if len <= self.offset {
+            return out;
+        }
+        let to_read = (len - self.offset).min(MAX_READ_CHUNK as u64) as usize;
         if f.seek(SeekFrom::Start(self.offset)).is_err() {
             return out;
         }
-        self.read_buf.resize(to_read, 0);
+        if self.read_buf.len() < to_read {
+            self.read_buf.resize(to_read, 0);
+        }
         let Ok(n) = f.read(&mut self.read_buf[..to_read]) else {
             return out;
         };
@@ -162,21 +224,46 @@ impl LogTailer {
             return out;
         }
         self.offset += n as u64;
-        if self.partial_bytes.is_empty() {
-            let consumed = self.process_complete_lines(&self.read_buf[..n], &mut out);
-            let rem = n - consumed;
-            if rem > 0 && rem <= MAX_PARTIAL_BYTES {
-                self.partial_bytes
-                    .extend_from_slice(&self.read_buf[consumed..n]);
+
+        let mut slice = &self.read_buf[..n];
+        if self.skip_until_newline {
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                self.skip_until_newline = false;
+                slice = &slice[nl_pos + 1..];
+            } else {
+                return out;
             }
-        } else {
-            self.partial_bytes.extend_from_slice(&self.read_buf[..n]);
-            let consumed = self.process_complete_lines(&self.partial_bytes, &mut out);
-            if consumed > 0 {
-                self.partial_bytes.drain(..consumed);
-            }
-            if self.partial_bytes.len() > MAX_PARTIAL_BYTES {
+        }
+
+        if !self.partial_bytes.is_empty() {
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                let first_seg = &slice[..=nl_pos];
+                if self.partial_bytes.len() + first_seg.len() <= MAX_PARTIAL_BYTES {
+                    self.partial_bytes.extend_from_slice(first_seg);
+                    self.process_complete_lines(&self.partial_bytes, &mut out);
+                }
                 self.partial_bytes.clear();
+                slice = &slice[nl_pos + 1..];
+            } else {
+                if self.partial_bytes.len() + slice.len() <= MAX_PARTIAL_BYTES {
+                    self.partial_bytes.extend_from_slice(slice);
+                } else {
+                    self.partial_bytes.clear();
+                    self.skip_until_newline = true;
+                }
+                return out;
+            }
+        }
+
+        if !slice.is_empty() {
+            let consumed = self.process_complete_lines(slice, &mut out);
+            let rem = slice.len() - consumed;
+            if rem > 0 {
+                if rem <= MAX_PARTIAL_BYTES {
+                    self.partial_bytes.extend_from_slice(&slice[consumed..]);
+                } else {
+                    self.skip_until_newline = true;
+                }
             }
         }
         out
@@ -320,5 +407,133 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "shader_warn");
+    }
+
+    #[test]
+    fn poll_handles_log_truncation_and_rotation() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "ivmon_log_tail_rotate_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"INFO initial header line 1234567890\n").unwrap();
+        let mut tailer = LogTailer::new(path.clone(), true, &[]).unwrap();
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"INFO incomplete trailing").unwrap();
+        }
+        assert!(tailer.poll().is_empty());
+
+        // Truncate/rotate file smaller than previous offset and write new event
+        std::fs::write(&path, b"WARN hitch: 140.0 ms after rotate\n").unwrap();
+        let events = tailer.poll();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "vodka_hitch");
+        assert!(events[0].1.starts_with("WARN hitch:"));
+    }
+
+    #[test]
+    fn poll_skips_overlong_line_without_false_tail_match() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "ivmon_log_tail_overlong_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"").unwrap();
+        let mut tailer = LogTailer::new(path.clone(), true, &[]).unwrap();
+
+        // Overlong line without '\n' in chunk 1 (> MAX_READ_CHUNK), with a marker in its tail in chunk 2
+        let mut payload = vec![b'a'; MAX_READ_CHUNK + 128];
+        payload.extend_from_slice(b" hitch: 200.0 ms\n");
+        payload.extend_from_slice(b"INFO cardmem level=4\n");
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+
+        assert!(tailer.poll().is_empty());
+        let events = tailer.poll();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "vodka_L4");
+    }
+
+    #[test]
+    fn poll_handles_crlf_split_across_256kb_boundary() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "ivmon_log_tail_crlf_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"").unwrap();
+        let mut tailer = LogTailer::new(path.clone(), true, &[]).unwrap();
+
+        let filler = b"INFO normal filler line 0123456789abcdef\n";
+        let target_line = b"WARN hitch: 133.0 ms tail\r";
+        let mut payload = Vec::with_capacity(MAX_READ_CHUNK + 64);
+        while payload.len() + filler.len() + target_line.len() <= MAX_READ_CHUNK {
+            payload.extend_from_slice(filler);
+        }
+        while payload.len() + target_line.len() < MAX_READ_CHUNK {
+            let last = payload.len() - 1;
+            payload.insert(last, b' ');
+        }
+        payload.extend_from_slice(target_line);
+        assert_eq!(payload.len(), MAX_READ_CHUNK);
+        // '\r' is the last byte of chunk 1; '\n' is the first byte of chunk 2
+        payload.push(b'\n');
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+
+        assert!(tailer.poll().is_empty());
+        let events = tailer.poll();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "vodka_hitch");
+        assert!(!events[0].1.ends_with('\r'));
+    }
+
+    #[test]
+    fn poll_strips_utf8_bom_and_detects_rename_rotation_even_when_larger() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let pid = std::process::id();
+        let path = dir.join(format!("ivmon_log_tail_bom_rot_{pid}.log"));
+        let rotated = dir.join(format!("ivmon_log_tail_bom_rot_{pid}.log.1"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&rotated);
+
+        // Initial small file (30 bytes)
+        std::fs::write(&path, b"INFO initial small log line\r\n").unwrap();
+        let rules = vec![("anchored".to_string(), r"^WARN\s+hitch:".to_string())];
+        let mut tailer = LogTailer::new(path.clone(), true, &rules).unwrap();
+
+        // Simulate Windows rename-rotation + new file with UTF-8 BOM and larger size (> 30 bytes)
+        std::fs::rename(&path, &rotated).unwrap();
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(b"\xEF\xBB\xBFWARN hitch: 155.0 ms bom line\r\n")
+                .unwrap();
+            f.write_all(b"INFO second line after rotation padding\r\n")
+                .unwrap();
+        }
+
+        let events = tailer.poll();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&rotated);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "vodka_hitch");
+        assert_eq!(events[1].0, "anchored");
+        assert!(!events[0].1.starts_with('\u{FEFF}'));
+        assert!(!events[0].1.ends_with('\r'));
     }
 }
