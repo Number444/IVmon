@@ -156,7 +156,7 @@ pub fn get_process_name_by_pid(pid: u32) -> Option<String> {
         if ok == 0 || size == 0 {
             return None;
         }
-        let slice = &buf[..size as usize];
+        let slice = &buf[..(size as usize).min(buf.len())];
         let start = slice
             .iter()
             .rposition(|&c| c == b'\\' as u16)

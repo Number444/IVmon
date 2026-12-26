@@ -10,7 +10,7 @@ It records full-resolution GPU, VRAM, RAM, CPU, **universal FPS / frametime (1% 
 
 ## Why IVmon?
 
-- **Near-Zero Observer Effect**: Native single static binary (**`2.16 MB`**, Rust + statically linked `zstd`). Directly calls `nvml.dll`, raw `pdh.dll` counters (zero-allocation UTF-16 matching), Win32 APIs, and kernel ETW paced by `CreateWaitableTimerExW(HIGH_RESOLUTION)` — **`0.032 ms` per full 22-channel sample** (`0.002%` estimated steady-state CPU at 10 Hz, **`2.6–3.3 MB`** physical working set).
+- **Near-Zero Observer Effect**: Native single static binary (**`1.32 MB`**, Rust + statically linked `zstd`). Directly calls `nvml.dll`, raw `pdh.dll` counters (zero-allocation UTF-16 matching + WDDM TDR auto-recovery), Win32 APIs, and kernel ETW paced by `CreateWaitableTimerExW(HIGH_RESOLUTION)` — **`~0.032–0.036 ms` per full 22-channel sample** (`0.002%` estimated steady-state CPU at 10 Hz, **`1.9 MB`** physical working set).
 - **Decoupled Zero-Intrusion ETW FPS (`v0.2.0`)**: Subscribes to Windows kernel `Microsoft-Windows-DXGI` & `Microsoft-Windows-D3D9` `Present` events (kernel-side Event-ID filtering + 12 KB lock-free SPSC ring + 5.6 KB fixed histogram) — works on any D3D9/11/12, Vulkan (DXGI swapchain), DLSS/XeSS/FSR Frame Generation, or GPU-accelerated app without DLL injection or anti-cheat triggers. Enabled by default; if ETW permission is unavailable or fails at runtime, it explicitly reports `fps_error` and falls back cleanly **without pausing or interrupting** other channels.
 - **High-Frequency, Lossless Storage (`.vmon` v1)**: Columnar block encoding (`Delta → ZigZag → LEB128 Varint → Zstd` with reusable bounded-window compressor) compresses 10 Hz lossless telemetry down to **`~3–12 bytes/sample`**, flushing independent blocks every N samples or seconds for crash safety.
 - **Root-Cause Observability**: Captures NVIDIA physical VRAM (`NVML`), per-process WDDM `Local`/`Shared` VRAM (`PDH`), `Adapter Dedicated` VRAM, and exact frame pacing (`1% Low` / `0.1% Low` / `P99` / `≥50ms` & `≥100ms` hitches) side-by-side — automatically exposing hidden driver/overlay VRAM gaps (`hidden_gap_mb`), NVML clock-throttle reasons (`throttle_pct`), and external app log events on the exact same millisecond timeline.
@@ -18,15 +18,15 @@ It records full-resolution GPU, VRAM, RAM, CPU, **universal FPS / frametime (1% 
 
 ## Multi-Iteration Optimization Benchmark
 
-| Metric | `v0.1.0` Baseline | `v0.2.0` (+ETW FPS) | `v0.2.0-opt` (Current) | Improvement |
+| Metric | `v0.1.0` Baseline | `v0.2.0` (+ETW FPS) | `v0.3.1` (Current) | Improvement |
 |---|---|---|---|---|
-| **Full sample latency** | `0.057 ms` | `0.047 ms` | **`0.032 ms`** | **-44%** |
-| **PDH VRAM poll latency** | `0.044 ms` | `0.039 ms` | **`0.024 ms`** | **-45%** (raw PDH + zero-alloc UTF-16) |
-| **ETW FPS `poll()` latency** | — | `0.000 ms` | **`0.000 ms`** | Lock-free SPSC ring |
-| **Physical RAM (Working Set)** | `35.8 MB` | `35.8 MB` | **`2.6–3.3 MB`** | **-91%** (post-init cold page trim) |
+| **Full sample latency** | `0.057 ms` | `0.047 ms` | **`0.032–0.036 ms`** | **-37%~44%** |
+| **PDH VRAM poll latency** | `0.044 ms` | `0.039 ms` | **`0.024 ms`** | **-45%** (raw PDH + zero-alloc UTF-16 + TDR recovery) |
+| **ETW FPS `poll()` latency** | — | `0.000 ms` | **`0.000 ms`** | Lock-free SPSC ring + `<0.2ms` Present dedup |
+| **Physical RAM (Working Set)** | `35.8 MB` | `35.8 MB` | **`1.9 MB`** | **-95%** (post-init cold page trim + streaming) |
 | **Steady-state CPU @ 10 Hz** | `0.004%` | `0.003%` | **`0.002%`** | **-50%** |
 | **1000-sample columnar encode** | `0.23 ms` | `0.23 ms` | **`0.13–0.17 ms`** | Reusable 32 KB window Zstd CCtx |
-| **Single static binary size** | `2.55 MB` | `2.60 MB` | **`2.16 MB`** | **-17%** vs `v0.2.0` |
+| **Single static binary size** | `2.55 MB` | `2.60 MB` | **`1.32 MB`** | **-49%** vs `v0.2.0` |
 | **Lossless `.vmon` density** | `~3–9 B/s` | `12.5 B/s` (6s) | **`11.98 B/s`** (6s) | `~3–6 B/s` in long sessions |
 
 *(Measured on NVIDIA GeForce RTX 4060 Laptop GPU 8 GB, Windows 11, 16 logical CPUs via `ivmon bench --samples 1000` and 10 Hz live sessions. Pure `fps+ram+cpu` mode uses only `1.0 MB` WS / `1.1 MB` Private RAM.)*
@@ -49,7 +49,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://cnb.cool/Num
 
 ### Option 2: Direct Prebuilt Binary
 
-Download the standalone `ivmon.exe` (`2.16 MB`, zero external DLLs) from [CNB Releases](https://cnb.cool/Number4444/IVmon/-/releases/latest) (or GitHub mirror) and place it anywhere on your `PATH`.
+Download the standalone `ivmon.exe` (`1.32 MB`, zero external DLLs) from [CNB Releases](https://cnb.cool/Number4444/IVmon/-/releases/latest) (or GitHub mirror) and place it anywhere on your `PATH`.
 
 ### Option 3: Install from Source via Cargo
 
@@ -106,6 +106,9 @@ ivmon summary .\session.vmon --from 60 --to 300
 
 # Re-tune deduplication tolerances without re-recording
 ivmon compact .\session.vmon --tol vram=32,card=48,gpu=8,fps=6 --debounce 2 --out .\tight.compact.csv
+
+# Pure-CLI A/B regression comparison (Markdown or JSON, with hitch clusters & noise-filtered verdict)
+ivmon diff .\baseline.vmon .\candidate.vmon
 ```
 
 ## Channels & Profiles

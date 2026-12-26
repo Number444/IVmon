@@ -55,6 +55,9 @@ impl Tolerances {
                 .trim()
                 .parse()
                 .map_err(|_| format!("invalid number in '{part}'"))?;
+            if !val.is_finite() {
+                return Err(format!("non-finite number in '{part}'"));
+            }
             match k.trim().to_ascii_lowercase().as_str() {
                 "vram" | "target_local" => self.vram_mb = val,
                 "shared" | "target_shared" => self.shared_mb = val,
@@ -1823,10 +1826,10 @@ struct IntTols {
 impl IntTols {
     #[inline]
     fn floor_limit(v: f64) -> Option<u32> {
-        if v < 0.0 {
-            None
-        } else if v >= u32::MAX as f64 {
+        if v.is_nan() || v >= u32::MAX as f64 {
             Some(u32::MAX)
+        } else if v < 0.0 {
+            None
         } else {
             Some(v.floor() as u32)
         }

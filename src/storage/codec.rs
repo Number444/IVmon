@@ -638,7 +638,7 @@ impl VmonStreamReader {
             if reader.read_exact(&mut tail).is_ok() && &tail[8..12] == INDEX_FOOTER_MAGIC {
                 let idx_offset = le_u64(&tail, 0);
                 if idx_offset >= header_end
-                    && idx_offset + 21 <= file_bytes
+                    && idx_offset.checked_add(21).is_some_and(|end| end <= file_bytes)
                     && reader.seek(SeekFrom::Start(idx_offset)).is_ok()
                 {
                     let mut tag_len = [0u8; 5];
@@ -646,12 +646,14 @@ impl VmonStreamReader {
                         let payload_len = le_u32(&tag_len, 1) as usize;
                         if payload_len >= 16
                             && payload_len <= MAX_PAYLOAD_LEN
-                            && idx_offset + 5 + payload_len as u64 == file_bytes
+                            && idx_offset
+                                .checked_add(5 + payload_len as u64)
+                                .is_some_and(|end| end == file_bytes)
                         {
                             let mut buf = vec![0u8; payload_len];
                             if reader.read_exact(&mut buf).is_ok() {
                                 let count = le_u32(&buf, 0) as usize;
-                                if 4 + count.saturating_mul(20) + 12 == payload_len {
+                                if count.saturating_mul(20).saturating_add(16) == payload_len {
                                     let mut entries = Vec::with_capacity(count);
                                     let mut pos = 4usize;
                                     let mut valid = true;
